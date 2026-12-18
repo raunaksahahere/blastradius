@@ -43,7 +43,7 @@ fn lock_queue_turns_an_instant_alter_into_an_outage() {
     // Checkout arrives at 2000, is let through at 7005, finishes at 7015.
     assert_eq!(r.summary.impacted, 1);
     assert_eq!(r.summary.max_delay_ms, 5005.0);
-    assert_eq!(r.summary.stall_ms, 5015.0);
+    assert_eq!(r.summary.stall_ms, 5005.0);
 }
 
 #[test]
@@ -198,5 +198,21 @@ fn concurrent_index_waits_without_blocking_anyone() {
     assert_eq!(
         (r.migration.outcome, r.migration.retries),
         (Outcome::LockTimeout, 0)
+    );
+}
+
+#[test]
+fn holds_list_only_locks_that_hurt_the_workload() {
+    let mut v = slow_report();
+    v["migration"] = json!([{"steps": [
+        {"label": "FK", "locks": [lock("orders", "ShareRowExclusive"), lock("idle", "AccessExclusive")],
+         "duration_ms": 10.0},
+        {"label": "UPDATE", "locks": [lock("orders", "RowExclusive")], "duration_ms": 500.0},
+    ]}]);
+    let holds = parse(v).holds();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(
+        (holds[0].held_ms, &holds[0].blocks[..]),
+        (510.0, &["checkout".to_string()][..])
     );
 }

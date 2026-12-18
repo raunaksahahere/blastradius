@@ -11,6 +11,7 @@ Everything here is read-only. Statements are stored as PostgreSQL normalises
 them, with `$1` in place of constants, so no data leaves the server.
 """
 
+import math
 import re
 import time
 from collections import defaultdict
@@ -32,10 +33,16 @@ POLL_SECONDS = 1.0
 LONG_MS = 2000
 """Above this, use observed transactions instead of statement statistics."""
 
+LONG_POOL = "long_transactions"
+
 type StatementKey = tuple[str, int]
 type Reporter = Callable[[str], None]
 
 _SUPPORTED = re.compile(r"\(*\s*(SELECT|INSERT|UPDATE|DELETE|MERGE|WITH|TABLE|VALUES)\b", re.I)
+_LOCKLESS = re.compile(
+    r"(BEGIN|START|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|SET|RESET|SHOW|DISCARD|DEALLOCATE)\b",
+    re.I,
+)
 _TARGET = re.compile(r"\b(?:FROM|INTO|UPDATE|TABLE)\s+(?:ONLY\s+)?([\w.\"]+)", re.I)
 # Normalising replaces constants even where the grammar does not allow a
 # parameter. These are equivalents that parse.
@@ -105,8 +112,12 @@ def _sample(connection: Connection[Any], seconds: float, limit: int, tell: Repor
     entries += long_entries
     if not entries:
         raise BlastRadiusError("no queries were observed; sample for longer or at a busier time")
-    roles = {entry["pool"] for entry in entries}
+    roles = {entry["pool"] for entry in entries} - {LONG_POOL}
     pools = {role: max(1, connections.get(role, 1)) for role in sorted(roles)}
+    if long_entries:
+        # Room for four standard deviations above the average number at once.
+        average = sum(e["rate_per_sec"] * e["duration_ms"] / 1000 for e in long_entries)
+        pools[LONG_POOL] = math.ceil(average + 4 * math.sqrt(average)) + 1
     document = yaml.dump(
         {"pools": pools, "queries": entries}, Dumper=_Dumper, sort_keys=False, width=1000
     )
@@ -114,7 +125,9 @@ def _sample(connection: Connection[Any], seconds: float, limit: int, tell: Repor
         f"# Sampled by blastradius {__version__} over {elapsed:.0f}s.\n"
         "# Pools are database roles, sized by the most connections seen at once. Replace the\n"
         "# sizes with your real pool limits. Add anything that was not running at the time:\n"
-        "# nightly reports, backups, batch jobs.\n" + document
+        "# nightly reports, backups, batch jobs.\n"
+        f"# {LONG_POOL} is not a real pool. It keeps those from crowding out other queries.\n"
+        + document
     )
 
 
@@ -238,11 +251,13 @@ def _statement_entries(
             }
         )
     total_calls = sum(
-        max(0, s.calls - (before[k].calls if k in before else 0)) for k, s in after.items()
+        max(0, s.calls - (before[k].calls if k in before else 0))
+        for k, s in after.items()
+        if not _LOCKLESS.match(s.query)
     )
     kept_calls = sum(observed[key][0] for key in kept)
     if total_calls:
-        tell(f"kept {len(entries)} statements, {kept_calls / total_calls:.0%} of all calls")
+        tell(f"kept {len(entries)} statements, {kept_calls / total_calls:.0%} of relevant calls")
     return entries
 
 
@@ -275,7 +290,7 @@ def _transaction_entries(
             {
                 "name": f"long_transaction_{number}",
                 "locks": locks,
-                "pool": role,
+                "pool": LONG_POOL,
                 "rate_per_sec": round(in_progress / duration_ms * 1000, 8),
                 "duration_ms": round(duration_ms),
             }

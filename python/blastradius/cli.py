@@ -3,14 +3,16 @@
 import argparse
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import cast
 
 from blastradius import __version__, report
+from blastradius.advice import alternatives, rewrites
 from blastradius.capture import capture
 from blastradius.errors import BlastRadiusError
-from blastradius.migration import plan_batches
+from blastradius.migration import Batch, plan_batches
 from blastradius.sample import sample
 from blastradius.scenario import Retry, Scenario, monte_carlo, simulate, with_lock_timeout
 from blastradius.sqlsplit import split_statements
@@ -19,6 +21,7 @@ from blastradius.workload import load_workload
 
 OVER_BUDGET = 1
 FAILED = 2
+INTERRUPTED = 130
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -31,7 +34,11 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     database = argparse.ArgumentParser(add_help=False)
-    database.add_argument("migration", type=Path, help="SQL migration file")
+    database.add_argument(
+        "migration",
+        nargs="+",
+        help="SQL files in the order they run, each its own transaction; - for standard input",
+    )
     database.add_argument("-w", "--workload", type=Path, required=True, help="workload YAML file")
     database.add_argument(
         "--dsn",
@@ -66,7 +73,12 @@ def _parser() -> argparse.ArgumentParser:
     runs.add_argument(
         "--max-stall-ms", type=_positive, help="exit with status 1 if the p95 stall exceeds this"
     )
-    runs.add_argument("--json", action="store_true", help="print the full result as JSON")
+    runs.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="text",
+        help="markdown suits pull request comments (default: text)",
+    )
 
     check = commands.add_parser(
         "check", parents=[database, timeout, seeded, runs], help="capture and simulate"
@@ -129,12 +141,28 @@ def _read(path: Path) -> str:
         raise BlastRadiusError(f"cannot read {path}: {error.strerror}") from error
 
 
+def _batches(path: str, autocommit: bool) -> list[Batch]:
+    text = sys.stdin.read() if path == "-" else _read(Path(path))
+    try:
+        return plan_batches(split_statements(text), not autocommit)
+    except BlastRadiusError as error:
+        raise BlastRadiusError(f"{path}: {error}") from error
+
+
 def _predict(args: argparse.Namespace, scenario: Scenario) -> int:
     result = monte_carlo(scenario, args.seed, args.runs)
-    if args.json:
+    if args.format == "json":
         print(json.dumps({"version": __version__, "scenario": scenario, "result": result}))
     else:
-        print(report.locks(scenario), report.prediction(scenario, result), sep="\n\n")
+        analysis = report.Analysis(
+            scenario,
+            result,
+            rewrites(scenario, result["holds"]),
+            alternatives(scenario, result),
+            args.max_stall_ms,
+        )
+        render = report.markdown if args.format == "markdown" else report.text
+        print(render(analysis))
     if args.max_stall_ms is not None and result["stall_ms"]["p95"] > args.max_stall_ms:
         print(
             f"\np95 stall {report.duration(result['stall_ms']['p95'])} exceeds the budget of "
@@ -182,7 +210,7 @@ def _run(args: argparse.Namespace) -> int:
     if not args.dsn:
         raise BlastRadiusError("no shadow database: pass --dsn or set BLASTRADIUS_DSN")
     workload = load_workload(args.workload)
-    migration = plan_batches(split_statements(_read(args.migration)), not args.autocommit)
+    migration = [batch for path in args.migration for batch in _batches(path, args.autocommit)]
     captured = capture(args.dsn, workload, migration, args.lock_timeout_ms, _retry(args))
     for reason in captured.skipped.values():
         _tell(f"warning: ignored, {reason}")
@@ -199,8 +227,13 @@ def _run(args: argparse.Namespace) -> int:
 
 def main() -> int:
     args = _parser().parse_args()
+    # Stop like Ctrl-C does, so that clones are dropped. CI systems send this.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         return _run(args)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return INTERRUPTED
     except BlastRadiusError as error:
         print(f"error: {error}", file=sys.stderr)
         return FAILED

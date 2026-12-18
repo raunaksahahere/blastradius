@@ -1,8 +1,11 @@
 """Lock capture against a real PostgreSQL server."""
 
+import io
 import json
 import secrets
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import psycopg
@@ -120,12 +123,14 @@ def test_cli_budget_and_saved_scenario(
     args = [example / "migration.sql", "-w", example / "workload.yaml", "--dsn", shadow]
     budget = ["--runs", 20, "--max-stall-ms", 1000]
     assert run_cli(monkeypatch, "check", *args, "--save", saved, *budget) == cli.OVER_BUDGET
-    assert "blocked by sales_report" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "blocked by sales_report" in output
+    assert "--lock-timeout-ms 250 --retries 30" in output
 
     # The same scenario fits the budget once lock_timeout bounds the wait.
     assert run_cli(monkeypatch, "simulate", saved, "--lock-timeout-ms", 500, *budget) == 0
     capsys.readouterr()
-    assert run_cli(monkeypatch, "simulate", saved, "--json") == 0
+    assert run_cli(monkeypatch, "simulate", saved, "--format", "json") == 0
     assert json.loads(capsys.readouterr().out)["result"]["baseline_impacted"] == 0
 
     assert run_cli(monkeypatch, "simulate", tmp_path / "missing.json") == cli.FAILED
@@ -202,3 +207,49 @@ def test_failing_concurrent_command_is_reported(shadow: str) -> None:
     sql = "CREATE UNIQUE INDEX CONCURRENTLY ON orders (customer_id)"
     with pytest.raises(BlastRadiusError, match="could not create unique index"):
         capture(shadow, workload(), [Batch([sql], concurrent=True)])
+
+
+def test_several_files_and_standard_input(
+    shadow: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first = tmp_path / "1.sql"
+    first.write_text("ALTER TABLE products ADD COLUMN sku text; ALTER TABLE products ADD a int")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("CREATE INDEX CONCURRENTLY ON products (sku)"))
+    args = [first, "-", "-w", ROOT / "examples/orders/workload.yaml", "--dsn", shadow]
+    assert run_cli(monkeypatch, "check", *args, "--runs", 5, "--format", "json") == 0
+    migration = json.loads(capsys.readouterr().out)["scenario"]["migration"]
+    assert [len(t["steps"]) for t in migration] == [3, 2]
+
+
+def test_interrupted_run_drops_its_clone(shadow: str, tmp_path: Path) -> None:
+    load = tmp_path / "workload.yaml"
+    load.write_text("{pools: {app: 1}, queries: [{name: q, sql: SELECT 1, rate_per_sec: 1}]}")
+    marker = secrets.token_hex(8)
+    migration = tmp_path / "migration.sql"
+    migration.write_text(f"SELECT pg_sleep(60), '{marker}'")
+
+    command = [sys.executable, "-m", "blastradius", "check", migration, "-w", load, "--dsn", shadow]
+    process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+    try:
+        # Not connected to the shadow itself: a database in use cannot be cloned.
+        server = psycopg.conninfo.make_conninfo(shadow, dbname="postgres")
+        with psycopg.connect(server, autocommit=True) as connection:
+            running = None
+            deadline = time.monotonic() + 15
+            while running is None:
+                assert time.monotonic() < deadline, "the migration never started"
+                running = connection.execute(
+                    "SELECT datname FROM pg_stat_activity "
+                    "WHERE query LIKE %s AND pid <> pg_backend_pid()",
+                    [f"%{marker}%"],
+                ).fetchone()
+                time.sleep(0.05)
+            process.terminate()
+            assert process.wait(timeout=15) == cli.INTERRUPTED
+            database = connection.execute("SELECT FROM pg_database WHERE datname = %s", running)
+            assert database.fetchone() is None
+    finally:
+        process.kill()

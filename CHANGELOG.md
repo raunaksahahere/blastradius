@@ -6,6 +6,29 @@ release may change the command line and the file formats.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-19
+
+### Added
+
+- Safer ways to run the same migration, each with its own prediction: with
+  `lock_timeout` and retries, or while the blocking query is not running.
+- Advice for statements that were slow on the shadow while blocking queries.
+- List of the locks that block the workload, for how long, and what they block.
+- `--format markdown` for pull request comments.
+- Several migration files in one run, and `-` for standard input.
+- Release workflow that builds wheels for Linux, macOS and Windows.
+
+### Changed
+
+- `--json` is now `--format json`.
+- Stall no longer counts the time a held-up request would have taken anyway.
+
+### Fixed
+
+- Interrupting or terminating a run drops its temporary database.
+- Capturing `CONCURRENTLY` commands no longer locks every table of the shadow,
+  which could fail with thousands of tables.
+
 ## [0.0.3] - 2026-12-19
 
 ### Added

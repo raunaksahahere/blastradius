@@ -16,7 +16,7 @@ import psycopg
 from psycopg import Connection
 
 from blastradius.errors import BlastRadiusError
-from blastradius.migration import Batch, label
+from blastradius.migration import Batch, one_line
 from blastradius.scenario import FORMAT, Lock, QueryClass, Retry, Scenario, Step, Transaction
 from blastradius.shadow import cloned_database
 from blastradius.sqlsplit import parameter_count
@@ -298,7 +298,7 @@ def _capture_transaction(
             now_held = _held_locks(connection, relations)
             steps.append(
                 {
-                    "label": label(statement),
+                    "label": one_line(statement),
                     "locks": _as_locks(now_held - held, relations),
                     "duration_ms": duration,
                     "lock_timeout_ms": timeout or None,
@@ -319,6 +319,7 @@ def _capture_concurrent(
     All of them wait for older transactions to end. A bystander transaction
     makes that wait happen, and the locks are read while it lasts.
     """
+    drops = statement.split(None, 1)[0].upper() == "DROP"
     timeout = _setting_ms(connection, "lock_timeout")
     set_lock_timeout(connection, 0)  # the bystander must not trigger it
     errors: list[Exception] = []
@@ -335,16 +336,21 @@ def _capture_concurrent(
     worker = threading.Thread(target=run)
     with psycopg.connect(clone) as bystander:
         bystander.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        # The snapshot stops all of them except DROP INDEX, which only waits for
+        # users of the table. Locking every table could exhaust the lock table.
         tables = _scalar(
             bystander,
             """
-            SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ')
-            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema'
-              AND n.nspname NOT LIKE 'pg\\_%'
+            SELECT string_agg(DISTINCT format('%%I.%%I', n.nspname, t.relname), ', ')
+            FROM pg_index x
+            JOIN pg_class i ON i.oid = x.indexrelid
+            JOIN pg_class t ON t.oid = x.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname NOT LIKE 'pg\\_%%' AND strpos(lower(%s), lower(i.relname)) > 0
             """,
+            statement,
         )
-        if tables:
+        if drops and tables:
             bystander.execute(f"LOCK TABLE {tables} IN ACCESS SHARE MODE".encode())
         pid = connection.info.backend_pid
         started = time.perf_counter()
@@ -360,9 +366,8 @@ def _capture_concurrent(
         raise errors[0]
     set_lock_timeout(connection, timeout)
 
-    drops = statement.split(None, 1)[0].upper() == "DROP"
     step: Step = {
-        "label": label(statement),
+        "label": one_line(statement),
         "locks": _as_locks(held, relations),
         "duration_ms": max(0.0, paused - started + finished_at - resumed) * 1000,
         "lock_timeout_ms": timeout or None,

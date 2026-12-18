@@ -52,8 +52,8 @@ transactions are polled instead, with the locks they hold. Their rate follows
 from Little's law, the average number in progress divided by the duration, which
 works even for a transaction far longer than the sample.
 
-**Stall** is the total time during which at least one impacted request was in
-flight. A request is impacted if it failed or took more than `slo_ms` longer than
+**Stall** is the total time during which at least one impacted request was held up,
+not counting the time it would have taken anyway. A request is impacted if it failed or took more than `slo_ms` longer than
 it would have without contention.
 
 ## Releasing

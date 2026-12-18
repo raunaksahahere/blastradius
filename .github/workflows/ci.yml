@@ -40,3 +40,4 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: docker compose up -d --wait
       - run: uv run --locked pytest
+      - run: cargo test -p blastradius-core --locked --test conformance

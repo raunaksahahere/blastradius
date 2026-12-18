@@ -27,7 +27,10 @@ pub fn summarize(records: &[Record], classes: usize, slo_ms: f64) -> Summary {
         summary.failed += usize::from(!r.ok);
         summary.max_delay_ms = summary.max_delay_ms.max(delay);
         if impacted {
-            stalled.push((r.arrival_ms, r.finish_ms));
+            // Without the request's own running time: a long report that was
+            // held up for a second is a second of stall.
+            let nominal = if r.ok { r.nominal_ms } else { 0.0 };
+            stalled.push((r.arrival_ms, r.finish_ms - nominal));
         }
     }
 
@@ -106,8 +109,8 @@ mod tests {
             100.0,
         );
         assert_eq!((s.total, s.impacted, s.failed), (4, 3, 0));
-        assert_eq!(s.stall_ms, 2500.0);
-        assert_eq!((s.stall_start_ms, s.stall_end_ms), (0.0, 6000.0));
+        assert_eq!(s.stall_ms, 1490.0 + 990.0);
+        assert_eq!((s.stall_start_ms, s.stall_end_ms), (0.0, 5990.0));
         assert_eq!(s.max_delay_ms, 990.0);
     }
 

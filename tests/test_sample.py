@@ -68,7 +68,9 @@ def test_sampled_workload_reproduces_the_traffic(live: str, tmp_path: Path) -> N
     # The sample is enough to predict that the migration gets stuck behind it.
     captured = capture(live, workload, [Batch(["ALTER TABLE orders ADD COLUMN note text"])])
     assert captured.skipped == {}
-    worst = monte_carlo(captured.scenario, 0, 50)["worst"]
+    result = monte_carlo(captured.scenario, 0, 50)
+    assert result["baseline_impacted"] == 0
+    worst = result["worst"]
     assert worst["migration"]["waits"][0]["blockers"] == ["long_transaction_1"]
 
 

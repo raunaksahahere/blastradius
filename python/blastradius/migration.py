@@ -56,6 +56,10 @@ def is_concurrent(statement: str) -> bool:
     return _CONCURRENT.match(without_literals(statement)) is not None
 
 
+def one_line(statement: str) -> str:
+    return " ".join(statement.split())
+
+
 def label(statement: str, width: int = 72) -> str:
-    text = " ".join(statement.split())
+    text = one_line(statement)
     return text if len(text) <= width else text[: width - 1] + "…"

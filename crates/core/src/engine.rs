@@ -504,6 +504,7 @@ pub fn simulate(scenario: &Scenario, seed: u64) -> Result<SimulationReport, Stri
 struct SeedOutcome {
     seed: u64,
     stall_ms: f64,
+    max_delay_ms: f64,
     impacted: f64,
     failed: f64,
     migration_ms: f64,
@@ -515,6 +516,7 @@ impl SeedOutcome {
         Self {
             seed: report.seed,
             stall_ms: report.summary.stall_ms,
+            max_delay_ms: report.summary.max_delay_ms,
             impacted: report.summary.impacted as f64,
             failed: report.summary.failed as f64,
             migration_ms: report.migration.duration_ms,
@@ -564,7 +566,10 @@ pub fn monte_carlo(
         ..scenario.clone()
     };
     Ok(MonteCarloReport {
+        first_seed,
         runs,
+        max_delay_ms: column(|o| o.max_delay_ms),
+        holds: scenario.holds(),
         stall_ms: column(|o| o.stall_ms),
         impacted: column(|o| o.impacted),
         failed: column(|o| o.failed),

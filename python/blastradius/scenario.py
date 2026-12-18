@@ -115,7 +115,19 @@ class Percentiles(TypedDict):
     max: float
 
 
+class Hold(TypedDict):
+    transaction: int
+    step: int
+    relation: str
+    mode: str
+    held_ms: float
+    blocks: list[str]
+
+
 class MonteCarlo(TypedDict):
+    first_seed: int
+    holds: list[Hold]
+    max_delay_ms: Percentiles
     runs: int
     stall_ms: Percentiles
     impacted: Percentiles
@@ -156,3 +168,9 @@ def with_lock_timeout(scenario: Scenario, lock_timeout_ms: float) -> Scenario:
         for transaction in scenario["migration"]
     ]
     return {**scenario, "migration": migration}
+
+
+def without_queries(scenario: Scenario, names: set[str]) -> Scenario:
+    """What if these were not running?"""
+    classes = [c for c in scenario["classes"] if c["name"] not in names]
+    return {**scenario, "classes": classes}

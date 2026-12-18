@@ -110,6 +110,38 @@ fn default_deadlock_timeout() -> f64 {
 }
 
 impl Scenario {
+    /// The migration's locks that conflict with the workload.
+    pub fn holds(&self) -> Vec<Hold> {
+        let mut holds = Vec::new();
+        for (t, transaction) in self.migration.iter().enumerate() {
+            for (s, step) in transaction.steps.iter().enumerate() {
+                let held_ms = transaction.steps[s..].iter().map(|s| s.duration_ms).sum();
+                for lock in &step.locks {
+                    let conflicts = |other: &LockRequest| {
+                        other.relation == lock.relation && other.mode.conflicts_with(lock.mode)
+                    };
+                    let blocks: Vec<String> = self
+                        .classes
+                        .iter()
+                        .filter(|c| c.locks.iter().any(conflicts))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    if !blocks.is_empty() {
+                        holds.push(Hold {
+                            transaction: t,
+                            step: s,
+                            relation: lock.relation.clone(),
+                            mode: lock.mode,
+                            held_ms,
+                            blocks,
+                        });
+                    }
+                }
+            }
+        }
+        holds
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let duration = |what: &str, v: f64| {
             if v.is_finite() && v >= 0.0 {
@@ -190,7 +222,7 @@ pub struct Summary {
     /// Delayed past the SLO, or failed.
     pub impacted: usize,
     pub failed: usize,
-    /// Time during which at least one impacted request was in flight.
+    /// Time during which at least one impacted request was held up.
     pub stall_ms: f64,
     pub stall_start_ms: f64,
     pub stall_end_ms: f64,
@@ -247,10 +279,26 @@ pub struct Percentiles {
     pub max: f64,
 }
 
+/// A lock the migration takes that conflicts with part of the workload.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Hold {
+    /// Indexes into `Scenario::migration` and its steps.
+    pub transaction: usize,
+    pub step: usize,
+    pub relation: String,
+    pub mode: LockMode,
+    /// From this step to the end of the transaction, without any waiting.
+    pub held_ms: f64,
+    /// Names of the classes that cannot run meanwhile.
+    pub blocks: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MonteCarloReport {
+    pub first_seed: u64,
     pub runs: usize,
     pub stall_ms: Percentiles,
+    pub max_delay_ms: Percentiles,
     pub impacted: Percentiles,
     pub failed: Percentiles,
     pub migration_failures: usize,
@@ -260,4 +308,5 @@ pub struct MonteCarloReport {
     /// Requests impacted under the worst seed with no migration at all.
     /// Non-zero means the workload is overloaded by itself.
     pub baseline_impacted: usize,
+    pub holds: Vec<Hold>,
 }
