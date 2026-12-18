@@ -31,18 +31,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["16", "17", "18"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.postgres }}
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+        postgres: ["14", "15", "16", "17", "18"]
     env:
-      BLASTRADIUS_TEST_DSN: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      POSTGRES_VERSION: ${{ matrix.postgres }}
+      BLASTRADIUS_TEST_DSN: postgresql://postgres:postgres@127.0.0.1:54329/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - run: docker compose up -d --wait
       - run: uv run --locked pytest

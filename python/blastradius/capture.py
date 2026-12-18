@@ -8,7 +8,9 @@ differences between PostgreSQL versions without special cases.
 import re
 import statistics
 import time
-from typing import Any
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any, get_args
 
 import psycopg
 from psycopg import Connection
@@ -16,19 +18,10 @@ from psycopg import Connection
 from blastradius.errors import BlastRadiusError
 from blastradius.scenario import Lock, QueryClass, Scenario, Step, Transaction
 from blastradius.shadow import cloned_database
-from blastradius.workload import Query, Workload
+from blastradius.sqlsplit import parameter_count
+from blastradius.workload import LockMode, Query, Workload
 
-# Weakest first, as in the PostgreSQL documentation.
-LOCK_MODES = [
-    "AccessShareLock",
-    "RowShareLock",
-    "RowExclusiveLock",
-    "ShareUpdateExclusiveLock",
-    "ShareLock",
-    "ShareRowExclusiveLock",
-    "ExclusiveLock",
-    "AccessExclusiveLock",
-]
+LOCK_MODES = get_args(LockMode)
 TIMING_RUNS = 3
 MIN_WARMUP_MS = 1000
 
@@ -40,6 +33,19 @@ _COMMIT = re.compile(r"(COMMIT|END)(\s+(WORK|TRANSACTION))?", re.IGNORECASE)
 _TRANSACTION_CONTROL = re.compile(
     r"(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|PREPARE\s+TRANSACTION)\b", re.IGNORECASE
 )
+
+
+class QueryFailed(BlastRadiusError):
+    pass
+
+
+@dataclass(frozen=True)
+class Capture:
+    scenario: Scenario
+    queries: list[Query]
+    """The queries in the scenario, in the order of its classes."""
+    skipped: dict[str, str]
+    """Reasons by name, for sampled queries the shadow could not plan."""
 
 
 def group_transactions(statements: list[str], single_transaction: bool) -> list[list[str]]:
@@ -72,22 +78,40 @@ def capture(
     workload: Workload,
     migration: list[list[str]],
     lock_timeout_ms: float | None = None,
-) -> Scenario:
+) -> Capture:
     with (
         cloned_database(dsn) as clone,
         psycopg.connect(clone, autocommit=True, prepare_threshold=None) as connection,
     ):
         relations = _user_relations(connection)
-        classes = [_capture_query(connection, query, relations) for query in workload.queries]
+        classes: list[QueryClass] = []
+        queries: list[Query] = []
+        skipped: dict[str, str] = {}
+        for query in workload.queries:
+            try:
+                classes.append(_capture_query(connection, query, relations))
+                queries.append(query)
+            except QueryFailed as error:
+                # Not all normalised SQL from pg_stat_statements is valid SQL.
+                if query.executable or query.locks is not None:
+                    raise
+                skipped[query.name] = str(error)
         transactions = _capture_migration(connection, migration, relations, lock_timeout_ms)
         deadlock_timeout = _setting_ms(connection, "deadlock_timeout")
 
     warmup = workload.warmup_ms
     if warmup is None:
-        earliest = min((t for q in workload.queries for t in q.at_ms), default=0.0)
-        longest = max((c["duration_ms"] for c in classes if c["rate_per_sec"]), default=0.0)
+        earliest = min((t for q in queries for t in q.at_ms), default=0.0)
+        longest = max(
+            (
+                c["duration_ms"] * (5 if c["distribution"] == "exponential" else 1)
+                for c in classes
+                if c["rate_per_sec"]
+            ),
+            default=0.0,
+        )
         warmup = max(MIN_WARMUP_MS, longest, -earliest)
-    return {
+    scenario: Scenario = {
         "pools": workload.pools,
         "classes": classes,
         "migration": transactions,
@@ -96,10 +120,11 @@ def capture(
         "slo_ms": workload.slo_ms,
         "deadlock_timeout_ms": deadlock_timeout or 1000,
     }
+    return Capture(scenario, queries, skipped)
 
 
 def _scalar(connection: Connection[Any], query: str, *args: Any) -> Any:
-    row = connection.execute(query, args).fetchone()
+    row = connection.execute(query.encode(), args or None).fetchone()
     assert row is not None
     return row[0]
 
@@ -117,7 +142,7 @@ def _user_relations(connection: Connection[Any]) -> Relations:
     """
     rows = connection.execute(
         """
-        SELECT c.oid, n.nspname || '.' || c.relname
+        SELECT c.oid, format('%I.%I', n.nspname, c.relname)
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'
         """
@@ -154,16 +179,15 @@ def _timed(connection: Connection[Any], statement: str) -> float:
 
 
 def _capture_query(connection: Connection[Any], query: Query, relations: Relations) -> QueryClass:
-    runs = 1 if query.duration_ms is not None else TIMING_RUNS
-    timings = []
     try:
-        for _ in range(runs):
-            with connection.transaction(force_rollback=True):
-                timings.append(_timed(connection, query.sql))
-                held = _held_locks(connection, relations)
+        if query.locks is not None:
+            locks, measured = _declared_locks(query, relations), 0.0
+        elif query.executable:
+            locks, measured = _executed_locks(connection, query, relations)
+        else:
+            locks, measured = _planned_locks(connection, query, relations), 0.0
     except psycopg.Error as error:
-        raise BlastRadiusError(f"query '{query.name}' failed on the shadow: {error}") from error
-    measured = statistics.median(timings)
+        raise QueryFailed(f"query '{query.name}' failed on the shadow: {error}") from error
     return {
         "name": query.name,
         "pool": query.pool,
@@ -171,8 +195,91 @@ def _capture_query(connection: Connection[Any], query: Query, relations: Relatio
         "at_ms": query.at_ms,
         "duration_ms": measured if query.duration_ms is None else query.duration_ms,
         "distribution": query.distribution,
-        "locks": _as_locks(held, relations),
+        "locks": locks,
     }
+
+
+def _declared_locks(query: Query, relations: Relations) -> list[Lock]:
+    assert query.locks is not None
+    oids = {name: oid for oid, name in relations.items()}
+    if unknown := query.locks.keys() - oids.keys():
+        raise QueryFailed(
+            f"query '{query.name}' locks {', '.join(sorted(unknown))}, which the shadow does not "
+            "have (names need a schema, as in public.orders)"
+        )
+    held: HeldLocks = {(oids[name], mode) for name, modes in query.locks.items() for mode in modes}
+    return _as_locks(held, relations)
+
+
+def _executed_locks(
+    connection: Connection[Any], query: Query, relations: Relations
+) -> tuple[list[Lock], float]:
+    assert query.sql is not None
+    timings = []
+    for _ in range(1 if query.duration_ms is not None else TIMING_RUNS):
+        with connection.transaction(force_rollback=True):
+            timings.append(_timed(connection, query.sql))
+            held = _held_locks(connection, relations)
+    return _as_locks(held, relations), statistics.median(timings)
+
+
+def _planned_locks(connection: Connection[Any], query: Query, relations: Relations) -> list[Lock]:
+    """Locks of a statement whose parameter values are unknown.
+
+    Planning takes the same locks as running, except for those taken by
+    foreign key checks, which are added here, and by user-defined triggers.
+    """
+    assert query.sql is not None
+    arguments = ", ".join(["NULL"] * parameter_count(query.sql))
+    try:
+        with connection.transaction(force_rollback=True):
+            # A custom plan would see the NULLs and optimise the tables away.
+            connection.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            connection.execute(b"PREPARE blastradius AS " + query.sql.encode())
+            plan = _scalar(connection, f"EXPLAIN (FORMAT JSON) EXECUTE blastradius ({arguments})")
+            held = _held_locks(connection, relations)
+            held |= _foreign_key_locks(connection, held, set(_operations(plan)))
+    finally:
+        connection.execute("DEALLOCATE ALL")
+    return _as_locks({lock for lock in held if lock[0] in relations}, relations)
+
+
+def _operations(plan: Any) -> Iterator[str]:
+    """Insert, Update, Delete or Merge, wherever they occur in a JSON plan."""
+    if isinstance(plan, list):
+        for item in plan:
+            yield from _operations(item)
+    elif isinstance(plan, dict):
+        if "Operation" in plan:
+            yield plan["Operation"]
+        for value in plan.values():
+            yield from _operations(value)
+
+
+def _foreign_key_locks(
+    connection: Connection[Any], held: HeldLocks, operations: set[str]
+) -> HeldLocks:
+    """Updates are assumed to change the referencing columns but not the referenced ones."""
+    written = {oid for oid, mode in held if mode == "RowExclusiveLock"}
+    keys = connection.execute(
+        "SELECT conrelid, confrelid, confdeltype::text FROM pg_constraint WHERE contype = 'f'"
+    ).fetchall()
+    locks: HeldLocks = set()
+    if operations & {"Insert", "Update", "Merge"}:
+        locks |= {(parent, "RowShareLock") for child, parent, _ in keys if child in written}
+    if operations & {"Delete", "Merge"}:
+        pending, seen = list(written), set(written)
+        while pending:
+            deleted_from = pending.pop()
+            for child, parent, on_delete in keys:
+                if parent != deleted_from:
+                    continue
+                cascades = on_delete in "cnd"  # cascade, set null, set default
+                locks.add((child, "RowExclusiveLock" if cascades else "RowShareLock"))
+                if on_delete == "c" and child not in seen:
+                    seen.add(child)
+                    pending.append(child)
+    return locks
 
 
 def _capture_migration(

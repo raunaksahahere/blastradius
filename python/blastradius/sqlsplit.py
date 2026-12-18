@@ -71,3 +71,23 @@ def _end_of_block_comment(script: str, position: int) -> int:
         depth += 1 if edge.group() == "/*" else -1
         position = edge.end()
     return position
+
+
+def without_literals(statement: str) -> str:
+    """The statement with strings and quoted names blanked, safe to search for keywords.
+
+    Expects the output of `split_statements`, which has no comments left.
+    """
+    code: list[str] = []
+    position = 0
+    while match := _TOKEN.search(statement, position):
+        code += [statement[position : match.start()], " "]
+        position = match.end()
+        if match.lastgroup == "dollar":
+            position = statement.index(match.group(), position) + len(match.group())
+    return "".join([*code, statement[position:]])
+
+
+def parameter_count(statement: str) -> int:
+    """The highest `$n` placeholder used."""
+    return max(map(int, re.findall(r"\$(\d+)", without_literals(statement))), default=0)

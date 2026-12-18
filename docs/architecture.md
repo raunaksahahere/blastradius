@@ -14,6 +14,7 @@ workload.yaml ─┘   (clone)     (JSON)   └─> replay on a clone ─> measu
 | Metrics | `crates/core/src/metrics.rs` | Stall, impacted requests, timeline |
 | Bindings | `crates/python` | JSON in, JSON out |
 | Capture | `python/blastradius/capture.py` | Locks and durations from a real server |
+| Sample | `python/blastradius/sample.py` | Workload file from a live database |
 | Verify | `python/blastradius/verify.py` | Replay against a real server |
 
 ## Decisions
@@ -35,6 +36,12 @@ same run, so any reported worst case can be reproduced.
 **Simulated and measured runs share code.** Both use the same arrival schedule
 and the same metrics function, so a difference between them is a difference in
 lock behaviour, not in bookkeeping.
+
+**Sampling uses two sources.** `pg_stat_statements` gives rates and durations but
+only for finished statements, and does not group them into transactions. Open
+transactions are polled instead, with the locks they hold. Their rate follows
+from Little's law, the average number in progress divided by the duration, which
+works even for a transaction far longer than the sample.
 
 **Stall** is the total time during which at least one impacted request was in
 flight. A request is impacted if it failed or took more than `slo_ms` longer than

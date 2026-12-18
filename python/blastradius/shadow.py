@@ -14,6 +14,16 @@ from psycopg.conninfo import make_conninfo
 
 from blastradius.errors import BlastRadiusError
 
+MINIMUM_VERSION = 14
+
+
+def require_supported_version(connection: psycopg.Connection) -> None:
+    version = connection.info.server_version // 10000
+    if version < MINIMUM_VERSION:
+        raise BlastRadiusError(
+            f"PostgreSQL {version} is not supported; version {MINIMUM_VERSION} or later is needed"
+        )
+
 
 @contextmanager
 def cloned_database(dsn: str) -> Iterator[str]:
@@ -22,6 +32,7 @@ def cloned_database(dsn: str) -> Iterator[str]:
     try:
         with psycopg.connect(dsn) as connection:
             source = connection.info.dbname
+            require_supported_version(connection)
         # CREATE DATABASE needs its template idle, so connect elsewhere.
         maintenance = "template1" if source == "postgres" else "postgres"
         admin = psycopg.connect(make_conninfo(dsn, dbname=maintenance), autocommit=True)

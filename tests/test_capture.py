@@ -21,7 +21,7 @@ def workload(**query: object) -> Workload:
 
 
 def captured(dsn: str, *statements: str) -> Scenario:
-    return capture(dsn, workload(), [list(statements)])
+    return capture(dsn, workload(), [list(statements)]).scenario
 
 
 def locks(step: Step) -> dict[str, str]:
@@ -48,7 +48,7 @@ def test_dropping_a_foreign_key_locks_the_referenced_table(shadow: str) -> None:
 
 def test_insert_locks_the_referenced_table(shadow: str) -> None:
     sql = "INSERT INTO orders (customer_id, total_cents) VALUES (1, 1)"
-    scenario = capture(shadow, workload(sql=sql), [["SELECT 1"]])
+    scenario = capture(shadow, workload(sql=sql), [["SELECT 1"]]).scenario
     held = {(lock["relation"], lock["mode"]) for lock in scenario["classes"][0]["locks"]}
     assert ("public.orders", "RowExclusiveLock") in held
     assert ("public.customers", "RowShareLock") in held
@@ -66,7 +66,7 @@ def test_lock_timeout_set_by_the_migration_is_honoured(shadow: str) -> None:
     sql = ["SET LOCAL lock_timeout = '2s'", "ALTER TABLE orders ADD COLUMN a int"]
     steps = captured(shadow, *sql)["migration"][0]["steps"]
     assert [s.get("lock_timeout_ms") for s in steps] == [None, 2000, None]
-    override = capture(shadow, workload(), [sql[1:]], lock_timeout_ms=300)
+    override = capture(shadow, workload(), [sql[1:]], lock_timeout_ms=300).scenario
     assert override["migration"][0]["steps"][0]["lock_timeout_ms"] == 300
 
 
@@ -124,3 +124,48 @@ def test_cli_budget_and_saved_scenario(
 
     assert run_cli(monkeypatch, "simulate", tmp_path / "missing.json") == cli.FAILED
     assert "cannot read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT * FROM orders WHERE id = $1", {("public.orders", "AccessShareLock")}),
+        (
+            "INSERT INTO orders (customer_id, total_cents) VALUES ($1, $2)",
+            {("public.orders", "RowExclusiveLock"), ("public.customers", "RowShareLock")},
+        ),
+        (
+            "DELETE FROM customers WHERE id = $1",
+            {("public.customers", "RowExclusiveLock"), ("public.orders", "RowShareLock")},
+        ),
+    ],
+)
+def test_parameterised_queries_lock_what_execution_would(
+    shadow: str, sql: str, expected: set[tuple[str, str]]
+) -> None:
+    load = workload(sql=sql, duration_ms=1)
+    held = capture(shadow, load, [["SELECT 1"]]).scenario["classes"][0]["locks"]
+    tables = {"public.orders", "public.customers", "public.products"}
+    actual = {(lock["relation"], lock["mode"]) for lock in held if lock["relation"] in tables}
+    assert actual == expected
+
+
+def test_unplannable_sampled_query_is_skipped_and_reported(shadow: str) -> None:
+    load = Workload.model_validate(
+        {
+            "pools": {"app": 1},
+            "queries": [
+                {"name": "bad", "sql": "SELECT $1 FROM gone", "rate_per_sec": 1, "duration_ms": 1},
+                {"name": "good", "sql": "SELECT 1", "rate_per_sec": 1},
+            ],
+        }
+    )
+    result = capture(shadow, load, [["SELECT 1"]])
+    assert [c["name"] for c in result.scenario["classes"]] == ["good"]
+    assert list(result.skipped) == ["bad"]
+
+
+def test_declared_locks_must_exist(shadow: str) -> None:
+    load = workload(sql=None, locks={"public.nope": ["ShareLock"]}, duration_ms=1)
+    with pytest.raises(BlastRadiusError, match=r"public\.nope"):
+        capture(shadow, load, [["SELECT 1"]])

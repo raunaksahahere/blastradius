@@ -1,14 +1,16 @@
 # Local PostgreSQL for the example and the integration tests.
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:${POSTGRES_VERSION:-17-alpine}
+    command: postgres -c shared_preload_libraries=pg_stat_statements -c max_connections=300
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: shop
-    ports: ["127.0.0.1:54329:5432"]
+      PGDATA: /pgdata
+    ports: ["127.0.0.1:${POSTGRES_PORT:-54329}:5432"]
     volumes:
       - ./examples/orders/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
-    tmpfs: /var/lib/postgresql/data
+    tmpfs: /pgdata
     healthcheck:
       test: pg_isready -U postgres -d shop -h 127.0.0.1
       interval: 1s

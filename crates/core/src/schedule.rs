@@ -1,5 +1,22 @@
-use crate::model::{Arrival, Distribution, Scenario};
+use crate::model::{Arrival, Class, Distribution, Scenario};
 use crate::rng::Rng;
+
+/// Long enough for pools to settle.
+const MIN_LEAD_MS: f64 = 1000.0;
+
+/// How early a class must start to be in steady state when the migration does.
+///
+/// An hour-long transaction needs an hour. Generating an hour of every fast
+/// query along with it would be wasted: those requests finish long before.
+fn lead_ms(scenario: &Scenario, class: &Class) -> f64 {
+    let lifetimes = match class.distribution {
+        Distribution::Fixed => 1.0,
+        Distribution::Exponential => 5.0,
+    };
+    scenario
+        .warmup_ms
+        .min(MIN_LEAD_MS.max(lifetimes * class.duration_ms))
+}
 
 /// Every request the workload will issue, ordered by arrival.
 pub fn schedule(scenario: &Scenario, seed: u64) -> Vec<Arrival> {
@@ -20,7 +37,7 @@ pub fn schedule(scenario: &Scenario, seed: u64) -> Vec<Arrival> {
         spec.at_ms.iter().for_each(|&t| push(t));
         if spec.rate_per_sec > 0.0 {
             let mean_gap = 1000.0 / spec.rate_per_sec;
-            let mut t = -scenario.warmup_ms + gaps.exponential(mean_gap);
+            let mut t = -lead_ms(scenario, spec) + gaps.exponential(mean_gap);
             while t < scenario.horizon_ms {
                 push(t);
                 t += gaps.exponential(mean_gap);

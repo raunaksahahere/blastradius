@@ -23,6 +23,12 @@ def test_example_workload_is_valid() -> None:
         ("{name: a, sql: SELECT 1; SELECT 2, rate_per_sec: 1}", "exactly one statement"),
         ("{name: a, sql: SELECT 1, rate_per_sec: 1, pool: x}", "undefined pool 'x'"),
         ("{name: a, sql: SELECT 1, rate_per_sec: -1}", "greater than or equal to 0"),
+        ("{name: a, rate_per_sec: 1}", "either sql or locks"),
+        ("{name: a, sql: SELECT $1, rate_per_sec: 1}", "needs duration_ms"),
+        (
+            "{name: a, locks: {public.t: [Share]}, rate_per_sec: 1, duration_ms: 1}",
+            "AccessShareLock",
+        ),
         ("{name: a, sql: SELECT 1, rate: 1}", "Extra inputs are not permitted"),
     ],
 )

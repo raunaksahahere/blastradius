@@ -10,6 +10,7 @@ from typing import cast
 from blastradius import __version__, report
 from blastradius.capture import capture, group_transactions
 from blastradius.errors import BlastRadiusError
+from blastradius.sample import sample
 from blastradius.scenario import Scenario, monte_carlo, simulate, with_lock_timeout
 from blastradius.sqlsplit import split_statements
 from blastradius.verify import measure
@@ -71,6 +72,23 @@ def _parser() -> argparse.ArgumentParser:
         parents=[database, timeout, seeded],
         help="run workload and migration on a real clone and compare with the prediction",
     )
+    sampling = commands.add_parser(
+        "sample",
+        help="write a workload file by watching a live database, read-only",
+        description="Write a workload file by watching a live database. Only reads statistics "
+        "views. Needs pg_stat_statements and the pg_read_all_stats role.",
+    )
+    sampling.add_argument("--dsn", required=True, help="the live database to watch")
+    sampling.add_argument("-o", "--output", type=Path, required=True, help="file to write")
+    sampling.add_argument(
+        "--seconds", type=_positive, default=60, help="how long to watch (default: 60)"
+    )
+    sampling.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=100,
+        help="keep this many statements by calls and by total time (default: 100)",
+    )
     return parser
 
 
@@ -118,7 +136,23 @@ def _predict(args: argparse.Namespace, scenario: Scenario) -> int:
     return 0
 
 
+def _tell(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _write(path: Path, text: str) -> None:
+    try:
+        path.write_text(text)
+    except OSError as error:
+        raise BlastRadiusError(f"cannot write {path}: {error.strerror}") from error
+
+
 def _run(args: argparse.Namespace) -> int:
+    if args.command == "sample":
+        _write(args.output, sample(args.dsn, args.seconds, args.limit, _tell))
+        _tell(f"wrote {args.output}")
+        return 0
+
     if args.command == "simulate":
         try:
             scenario = cast(Scenario, json.loads(_read(args.scenario)))
@@ -132,14 +166,16 @@ def _run(args: argparse.Namespace) -> int:
         raise BlastRadiusError("no shadow database: pass --dsn or set BLASTRADIUS_DSN")
     workload = load_workload(args.workload)
     migration = group_transactions(split_statements(_read(args.migration)), not args.autocommit)
-    scenario = capture(args.dsn, workload, migration, args.lock_timeout_ms)
+    captured = capture(args.dsn, workload, migration, args.lock_timeout_ms)
+    for reason in captured.skipped.values():
+        _tell(f"warning: ignored, {reason}")
     if args.command == "check":
         if args.save:
-            args.save.write_text(json.dumps(scenario, indent=2) + "\n")
-        return _predict(args, scenario)
+            _write(args.save, json.dumps(captured.scenario, indent=2) + "\n")
+        return _predict(args, captured.scenario)
 
-    predicted = simulate(scenario, args.seed)
-    measured = measure(args.dsn, workload, migration, scenario, args.seed, args.lock_timeout_ms)
+    predicted = simulate(captured.scenario, args.seed)
+    measured = measure(args.dsn, captured, migration, args.seed, args.lock_timeout_ms)
     print(report.comparison(predicted, measured))
     return 0
 

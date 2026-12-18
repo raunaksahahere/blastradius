@@ -7,7 +7,19 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from blastradius.errors import BlastRadiusError
-from blastradius.sqlsplit import split_statements
+from blastradius.sqlsplit import parameter_count, split_statements
+
+LockMode = Literal[
+    "AccessShareLock",
+    "RowShareLock",
+    "RowExclusiveLock",
+    "ShareUpdateExclusiveLock",
+    "ShareLock",
+    "ShareRowExclusiveLock",
+    "ExclusiveLock",
+    "AccessExclusiveLock",
+]
+"""Weakest first, named as in `pg_locks`."""
 
 NonNegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
@@ -17,8 +29,13 @@ class _Model(BaseModel):
 
 
 class Query(_Model):
+    """Something the application does, given as SQL or as the locks it holds."""
+
     name: str
-    sql: str
+    sql: str | None = None
+    """One statement. With `$1` placeholders it is planned but not executed."""
+    locks: dict[str, Annotated[list[LockMode], Field(min_length=1)]] | None = None
+    """Lock modes by relation, for transactions that no single statement describes."""
     pool: str = "app"
     rate_per_sec: NonNegative = 0
     """Average rate of randomly timed (Poisson) arrivals."""
@@ -28,9 +45,16 @@ class Query(_Model):
     """Measured on the shadow database when omitted."""
     distribution: Literal["fixed", "exponential"] = "fixed"
 
+    @property
+    def executable(self) -> bool:
+        """Whether the statement itself can run, as opposed to only its locks."""
+        return self.sql is not None and parameter_count(self.sql) == 0
+
     @field_validator("sql")
     @classmethod
-    def _single_statement(cls, sql: str) -> str:
+    def _single_statement(cls, sql: str | None) -> str | None:
+        if sql is None:
+            return None
         try:
             statements = split_statements(sql)
         except BlastRadiusError as error:
@@ -40,9 +64,15 @@ class Query(_Model):
         return statements[0]
 
     @model_validator(mode="after")
-    def _arrives(self) -> Self:
+    def _complete(self) -> Self:
+        if (self.sql is None) == (self.locks is None):
+            raise ValueError(f"query '{self.name}' needs either sql or locks")
         if not self.rate_per_sec and not self.at_ms:
             raise ValueError(f"query '{self.name}' needs rate_per_sec or at_ms")
+        if self.duration_ms is None and not self.executable:
+            raise ValueError(
+                f"query '{self.name}' needs duration_ms, because it cannot be executed to time it"
+            )
         return self
 
 

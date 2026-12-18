@@ -22,6 +22,29 @@ TRAFFIC = [
     {"name": "read", "sql": "SELECT * FROM orders WHERE id = 5", "rate_per_sec": 30},
     {"name": "other", "sql": "SELECT * FROM products WHERE id = 5", "rate_per_sec": 30},
 ]
+# The same load as `sample` would describe it: nothing here can be executed.
+SAMPLED = [
+    {
+        "name": "long_transaction_1",
+        "locks": {"public.orders": ["AccessShareLock"], "public.orders_pkey": ["AccessShareLock"]},
+        "pool": "analytics",
+        "at_ms": [-500],
+        "duration_ms": 2500,
+    },
+    {
+        "name": "write",
+        "sql": "INSERT INTO orders (customer_id, total_cents) VALUES ($1, $2)",
+        "rate_per_sec": 20,
+        "duration_ms": 3,
+    },
+    {
+        "name": "read",
+        "sql": "SELECT * FROM products WHERE id = $1",
+        "rate_per_sec": 30,
+        "duration_ms": 5,
+        "distribution": "exponential",
+    },
+]
 ADD_COLUMN = "ALTER TABLE orders ADD COLUMN note text"
 
 
@@ -37,6 +60,7 @@ ADD_COLUMN = "ALTER TABLE orders ADD COLUMN note text"
         pytest.param(
             [ADD_COLUMN], [REPORT, *TRAFFIC], 60, 800, "lock_timeout", 800, id="lock-timeout"
         ),
+        pytest.param([ADD_COLUMN], SAMPLED, 60, None, "completed", 2000, id="sampled-workload"),
         pytest.param(
             ["LOCK TABLE orders IN SHARE MODE", "SELECT pg_sleep(1.5)"],
             TRAFFIC,
@@ -65,9 +89,9 @@ def test_prediction_matches_postgres(
             "horizon_ms": 3500,
         }
     )
-    scenario = capture(shadow, workload, [migration], lock_timeout_ms)
-    predicted = simulate(scenario, seed=1)
-    measured = measure(shadow, workload, [migration], scenario, 1, lock_timeout_ms)
+    captured = capture(shadow, workload, [migration], lock_timeout_ms)
+    predicted = simulate(captured.scenario, seed=1)
+    measured = measure(shadow, captured, [migration], 1, lock_timeout_ms)
     p, m = predicted["summary"], measured.summary
 
     assert predicted["migration"]["outcome"] == measured.migration_outcome == outcome

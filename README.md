@@ -85,8 +85,14 @@ uv run blastradius simulate scenario.json --lock-timeout-ms 500
    Its size matters: that is where statement durations are measured.
    blastradius works on a temporary clone of it and never modifies the shadow
    itself. The role needs `CREATEDB`, and nothing else may be connected.
-2. **Workload.** List your main queries, their rates and pools, and above all
-   the slow ones. `pg_stat_statements` has the numbers. See
+2. **Workload.** Let blastradius write it by watching your live database:
+
+   ```sh
+   blastradius sample --dsn "$PRODUCTION_DSN" --seconds 300 -o workload.yaml
+   ```
+
+   Then set the real pool sizes and add what was not running at the time, such
+   as nightly reports and backups. You can also write the file by hand, as in
    [`examples/orders/workload.yaml`](examples/orders/workload.yaml).
 3. **CI.** Set a budget. `check` exits with 1 when the p95 stall exceeds it,
    and with 2 on errors.
@@ -101,12 +107,27 @@ uv run blastradius simulate scenario.json --lock-timeout-ms 500
 | `slo_ms` | Extra latency that counts as impacted (250) |
 | `horizon_ms` | Length of traffic after the migration starts (30000) |
 | `warmup_ms` | Length of traffic before it starts (automatic) |
-| `queries[].sql` | One statement; it runs on the clone, then rolls back |
+| `queries[].sql` | One statement; it runs on the clone, then rolls back. With `$1` placeholders it is planned, not run |
+| `queries[].locks` | Instead of `sql`: the locks held, such as `public.orders: [AccessShareLock]` |
 | `queries[].pool` | Pool it uses (`app`) |
 | `queries[].rate_per_sec` | Average rate of randomly timed arrivals |
 | `queries[].at_ms` | Arrivals at exact times; negative is before the migration |
 | `queries[].duration_ms` | Measured on the shadow when omitted |
 | `queries[].distribution` | `fixed` or `exponential` |
+
+### What sampling does to production
+
+It opens one connection, sets it to read-only, and reads `pg_stat_statements`
+twice and `pg_stat_activity` with `pg_locks` once a second. It needs the
+`pg_stat_statements` extension and a role with `pg_read_all_stats`:
+
+```sql
+CREATE ROLE blastradius LOGIN PASSWORD '...' IN ROLE pg_read_all_stats;
+```
+
+Queries are saved with `$1` in place of constants, so the file holds no customer
+data. Long transactions are saved as the locks they hold, not as SQL. That
+includes sessions left idle in a transaction, which statistics never show.
 
 By default the migration runs in one transaction. Use `--autocommit` if your
 migration tool commits after each statement.
@@ -121,6 +142,8 @@ migration tool commits after each statement.
   use, `verify` shows failures that `check` does not.
 - `pg_locks` does not show the order in which one statement takes several
   locks. blastradius assumes strongest first.
+- Foreign key checks are accounted for in `$1` queries, but triggers you wrote
+  yourself are not. Queries given with real values have no such gap.
 - A prediction is only as good as the workload file. A report you leave out
   cannot block anything.
 

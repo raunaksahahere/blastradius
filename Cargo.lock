@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "blastradius-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "blastradius-python"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "blastradius-core",
  "pyo3",

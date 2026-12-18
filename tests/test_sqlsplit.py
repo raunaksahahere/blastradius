@@ -1,6 +1,6 @@
 import pytest
 from blastradius.errors import BlastRadiusError
-from blastradius.sqlsplit import split_statements
+from blastradius.sqlsplit import parameter_count, split_statements
 
 
 @pytest.mark.parametrize(
@@ -30,3 +30,16 @@ def test_split(script: str, expected: list[str]) -> None:
 def test_unterminated(script: str) -> None:
     with pytest.raises(BlastRadiusError, match="unterminated"):
         split_statements(script)
+
+
+@pytest.mark.parametrize(
+    ("statement", "count"),
+    [
+        ("SELECT 1", 0),
+        ("SELECT $2, $1", 2),
+        ("SELECT '$1', \"$2\", $$ $3 $$, $t$ $4 $t$", 0),
+        ("SELECT a$1 FROM t WHERE b = $10", 10),
+    ],
+)
+def test_parameter_count(statement: str, count: int) -> None:
+    assert parameter_count(statement) == count

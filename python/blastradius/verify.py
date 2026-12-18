@@ -5,16 +5,17 @@ PostgreSQL clone, while the real migration runs.
 """
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass
 
 import psycopg
 from psycopg import AsyncConnection
 
+from blastradius.capture import Capture
 from blastradius.errors import BlastRadiusError
-from blastradius.scenario import Arrival, Record, Scenario, Summary, schedule, summarize
+from blastradius.scenario import Arrival, Record, Summary, schedule, summarize
 from blastradius.shadow import cloned_database
-from blastradius.workload import Workload
 
 
 @dataclass(frozen=True)
@@ -26,38 +27,34 @@ class Measurement:
 
 def measure(
     dsn: str,
-    workload: Workload,
+    captured: Capture,
     migration: list[list[str]],
-    scenario: Scenario,
     seed: int,
     lock_timeout_ms: float | None = None,
 ) -> Measurement:
-    for query in workload.queries:
-        if query.distribution != "fixed":
+    for query in captured.queries:
+        if query.executable and query.distribution != "fixed":
             raise BlastRadiusError(
                 f"query '{query.name}': only fixed durations can be verified, because real SQL "
                 "does not follow the sampled ones"
             )
     with cloned_database(dsn) as clone:
-        replay = _Replay(workload, migration, scenario, lock_timeout_ms)
+        replay = _Replay(captured, migration, lock_timeout_ms)
         try:
-            return asyncio.run(replay.run(clone, schedule(scenario, seed)))
+            return asyncio.run(replay.run(clone, schedule(captured.scenario, seed)))
         except psycopg.OperationalError as error:
             raise BlastRadiusError(f"verification could not run: {error}") from error
 
 
 class _Replay:
     def __init__(
-        self,
-        workload: Workload,
-        migration: list[list[str]],
-        scenario: Scenario,
-        lock_timeout_ms: float | None,
+        self, captured: Capture, migration: list[list[str]], lock_timeout_ms: float | None
     ) -> None:
-        self.workload = workload
+        self.queries = captured.queries
+        self.scenario = captured.scenario
         self.migration = migration
-        self.scenario = scenario
         self.lock_timeout_ms = lock_timeout_ms
+        self.lockable: set[str] = set()
         self.origin = 0.0
 
     def now_ms(self) -> float:
@@ -77,41 +74,66 @@ class _Replay:
 
         try:
             pools: dict[str, asyncio.Queue[AsyncConnection]] = {}
-            for name, size in self.workload.pools.items():
+            for name, size in self.scenario["pools"].items():
                 pools[name] = asyncio.Queue()
                 for _ in range(size):
                     pools[name].put_nowait(await connect())
             migrator = await connect()
+            rows = await migrator.execute(
+                """
+                SELECT format('%I.%I', n.nspname, c.relname)
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p', 'v')
+                """
+            )
+            self.lockable = {name for (name,) in await rows.fetchall()}
             if self.lock_timeout_ms is not None:
                 await migrator.execute(
                     "SELECT set_config('lock_timeout', %s, false)",
                     [f"{max(1, round(self.lock_timeout_ms))}ms"],
                 )
-            self.origin = time.perf_counter() + self.scenario["warmup_ms"] / 1000
+            lead_ms = max(0.0, -arrivals[0]["at_ms"]) if arrivals else 0.0
+            self.origin = time.perf_counter() + lead_ms / 1000
             async with asyncio.TaskGroup() as group:
                 migration = group.create_task(self._migrate(migrator))
                 requests = []
                 for arrival in arrivals:
                     await self.sleep_until(arrival["at_ms"])
-                    pool = pools[self.workload.queries[arrival["class"]].pool]
+                    pool = pools[self.queries[arrival["class"]].pool]
                     requests.append(group.create_task(self._request(pool, arrival)))
         finally:
             for connection in connections:
                 await connection.close()
         outcome, duration = migration.result()
         records = [request.result() for request in requests]
-        summary = summarize(records, len(self.workload.queries), self.scenario["slo_ms"])
+        summary = summarize(records, len(self.queries), self.scenario["slo_ms"])
         return Measurement(summary, outcome, duration)
+
+    def _sql(self, arrival: Arrival) -> str:
+        query = self.queries[arrival["class"]]
+        if query.executable:
+            assert query.sql is not None
+            return query.sql
+        # Unknown parameters or only locks: hold the same locks for as long.
+        # LOCK accepts tables and views; index locks always come with one.
+        statements = ["BEGIN"]
+        for lock in self.scenario["classes"][arrival["class"]]["locks"]:
+            if lock["relation"] in self.lockable:
+                mode = re.sub(r"(?<!^)(?=[A-Z])", " ", lock["mode"].removesuffix("Lock")).upper()
+                statements.append(f"LOCK TABLE {lock['relation']} IN {mode} MODE")
+        statements += [f"SELECT pg_sleep({arrival['duration_ms'] / 1000})", "COMMIT"]
+        return "; ".join(statements)
 
     async def _request(self, pool: asyncio.Queue[AsyncConnection], arrival: Arrival) -> Record:
         connection = await pool.get()
         try:
-            await connection.execute(self.workload.queries[arrival["class"]].sql.encode())
+            await connection.execute(self._sql(arrival).encode())
             ok = True
         except psycopg.Error:
             # An error is an outcome to count: the migration may have killed or
             # broken this query.
             ok = False
+            await connection.rollback()
         finally:
             finished = self.now_ms()
             pool.put_nowait(connection)
