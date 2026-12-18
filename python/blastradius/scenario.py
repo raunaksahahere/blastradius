@@ -5,7 +5,7 @@ with no database. These types mirror `crates/core/src/model.rs`.
 """
 
 import json
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from blastradius import _core
 from blastradius.errors import BlastRadiusError
@@ -26,18 +26,32 @@ class QueryClass(TypedDict):
     locks: list[Lock]
 
 
+class Lockers(TypedDict):
+    lockers: str
+
+
 class Step(TypedDict):
     label: str
     locks: list[Lock]
     duration_ms: float
     lock_timeout_ms: NotRequired[float | None]
+    wait_for: NotRequired[Lockers | Literal["transactions"] | None]
 
 
 class Transaction(TypedDict):
     steps: list[Step]
 
 
+class Retry(TypedDict):
+    attempts: int
+    delay_ms: float
+
+
+FORMAT = 1
+
+
 class Scenario(TypedDict):
+    format: int
     pools: dict[str, int]
     classes: list[QueryClass]
     migration: list[Transaction]
@@ -45,6 +59,7 @@ class Scenario(TypedDict):
     horizon_ms: float
     slo_ms: float
     deadlock_timeout_ms: float
+    retry: Retry | None
 
 
 # "class" is a keyword, hence the functional syntax.
@@ -74,8 +89,7 @@ class Summary(TypedDict):
 
 class Wait(TypedDict):
     step: str
-    relation: str
-    mode: str
+    lock: Lock | None
     waited_ms: float
     blockers: list[str]
 
@@ -83,6 +97,7 @@ class Wait(TypedDict):
 class MigrationReport(TypedDict):
     outcome: str
     duration_ms: float
+    retries: int
     waits: list[Wait]
 
 
@@ -106,6 +121,7 @@ class MonteCarlo(TypedDict):
     impacted: Percentiles
     failed: Percentiles
     migration_failures: int
+    migration_ms: Percentiles
     worst: Simulation
     baseline_impacted: int
 

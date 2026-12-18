@@ -29,6 +29,15 @@ conflicts with a held lock or with a request queued ahead of it. A transaction
 that already holds a lock blocking someone in the queue goes ahead of them. On
 release, the queue is scanned in order and compatible requests are granted.
 
+**The queue is checked against PostgreSQL, not just against its documentation.**
+`crates/core/tests/conformance.rs` runs random lock, cancel and rollback
+operations through both and compares the full state after each step.
+
+**`CONCURRENTLY` is captured by getting in its way.** These commands commit as they
+go, so there is no moment at which their locks can be read from the same
+session. They do wait for older transactions, so the capture opens one, reads
+the locks while the command waits, and then lets it go.
+
 **Runs are deterministic.** Time is integer microseconds, ties break by insertion
 order, and the random generator is part of the codebase. A seed always gives the
 same run, so any reported worst case can be reproduced.

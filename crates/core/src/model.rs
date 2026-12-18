@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::locks::LockMode;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockRequest {
     pub relation: String,
@@ -49,6 +49,30 @@ pub struct Step {
     /// `lock_timeout` in effect, per lock acquisition as in PostgreSQL.
     #[serde(default)]
     pub lock_timeout_ms: Option<f64>,
+    /// Other transactions that must end before the step can run.
+    #[serde(default)]
+    pub wait_for: Option<WaitFor>,
+}
+
+/// How `CONCURRENTLY` commands wait. They do so without blocking anyone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitFor {
+    /// Transactions holding a lock on the step's relations that conflicts with
+    /// this mode.
+    Lockers(LockMode),
+    /// Every transaction in progress. PostgreSQL only waits for those with a
+    /// snapshot, so this is too pessimistic for some that sit idle.
+    Transactions,
+}
+
+/// What to do when the migration hits `lock_timeout`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    /// Retries of each transaction after its first attempt.
+    pub attempts: u32,
+    pub delay_ms: f64,
 }
 
 /// Locks are held until the end of the transaction.
@@ -61,6 +85,8 @@ pub struct Transaction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
+    /// Version of this file format.
+    pub format: u32,
     pub pools: BTreeMap<String, u32>,
     pub classes: Vec<Class>,
     pub migration: Vec<Transaction>,
@@ -72,7 +98,12 @@ pub struct Scenario {
     pub slo_ms: f64,
     #[serde(default = "default_deadlock_timeout")]
     pub deadlock_timeout_ms: f64,
+    #[serde(default)]
+    pub retry: Option<Retry>,
 }
+
+/// Increased when old scenario files would be misread.
+pub const FORMAT: u32 = 1;
 
 fn default_deadlock_timeout() -> f64 {
     1000.0
@@ -87,6 +118,15 @@ impl Scenario {
                 Err(format!("{what} must be a non-negative number, got {v}"))
             }
         };
+        if self.format != FORMAT {
+            return Err(format!(
+                "scenario format {} is not supported, expected {FORMAT}; capture it again",
+                self.format
+            ));
+        }
+        if let Some(retry) = &self.retry {
+            duration("retry delay_ms", retry.delay_ms)?;
+        }
         duration("warmup_ms", self.warmup_ms)?;
         duration("horizon_ms", self.horizon_ms)?;
         duration("slo_ms", self.slo_ms)?;
@@ -169,14 +209,14 @@ pub enum Outcome {
     Deadlock,
 }
 
-/// A lock the migration had to wait for.
+/// Something the migration had to wait for.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MigrationWait {
     pub step: String,
-    pub relation: String,
-    pub mode: LockMode,
+    /// The lock it wanted, or `None` if it waited for transactions to end.
+    pub lock: Option<LockRequest>,
     pub waited_ms: f64,
-    /// Names of the classes holding conflicting locks when the wait began.
+    /// Names of the classes in the way when the wait began.
     pub blockers: Vec<String>,
 }
 
@@ -184,6 +224,8 @@ pub struct MigrationWait {
 pub struct MigrationReport {
     pub outcome: Outcome,
     pub duration_ms: f64,
+    /// Attempts cut short by `lock_timeout` and tried again.
+    pub retries: u32,
     pub waits: Vec<MigrationWait>,
 }
 
@@ -212,6 +254,7 @@ pub struct MonteCarloReport {
     pub impacted: Percentiles,
     pub failed: Percentiles,
     pub migration_failures: usize,
+    pub migration_ms: Percentiles,
     /// Full report for the seed with the longest stall.
     pub worst: SimulationReport,
     /// Requests impacted under the worst seed with no migration at all.

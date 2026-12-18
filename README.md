@@ -57,9 +57,11 @@ Prediction against real PostgreSQL (seed 0)
   measured  |      ▁▁▁▁▂▂▂▃▃▄▄▄▅▅▆▆▇▇▇███                                |
 ```
 
-The test suite makes the same comparison for four situations (lock queue, pool
-exhaustion, `lock_timeout`, write-only blocking) and fails if they drift apart.
-It passes on PostgreSQL 16, 17 and 18. These are small synthetic workloads; see
+The test suite makes the same comparison for seven situations, including pool
+exhaustion, `lock_timeout` with retries and `CREATE INDEX CONCURRENTLY`. A second
+test sends thousands of random lock requests to the simulator and to a real
+server, and requires the same holders and waiters after every one. Both pass on
+PostgreSQL 14 to 18. The workloads are small and synthetic; see
 [Limitations](#limitations).
 
 ## Try it
@@ -76,7 +78,7 @@ uv run blastradius check  migration.sql -w workload.yaml --save scenario.json
 uv run blastradius verify migration.sql -w workload.yaml
 
 # What if? A saved scenario needs no database.
-uv run blastradius simulate scenario.json --lock-timeout-ms 500
+uv run blastradius simulate scenario.json --lock-timeout-ms 500 --retries 20
 ```
 
 ## Use it on your project
@@ -130,11 +132,16 @@ data. Long transactions are saved as the locks they hold, not as SQL. That
 includes sessions left idle in a transaction, which statistics never show.
 
 By default the migration runs in one transaction. Use `--autocommit` if your
-migration tool commits after each statement.
+migration tool commits after each statement. A `CONCURRENTLY` statement needs its
+own file or `--autocommit`, just as it does in PostgreSQL.
 
 ## Limitations
 
-- `CONCURRENTLY` operations are rejected, not guessed at.
+- Of the statements that cannot run inside a transaction, only `CREATE INDEX`,
+  `DROP INDEX` and `REINDEX` with `CONCURRENTLY` are supported. Others, such as
+  `VACUUM`, are rejected.
+- `CONCURRENTLY` is assumed to wait for every open transaction. PostgreSQL skips
+  some idle ones, so the real command may finish sooner.
 - Only relation locks are modelled. Row locks and advisory locks are not.
 - CPU and I/O contention are not modelled, so recovery after a long stall may
   be slower than predicted.

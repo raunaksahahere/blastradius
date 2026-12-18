@@ -5,8 +5,8 @@ from its text. That covers foreign keys, indexes, partitions, triggers and
 differences between PostgreSQL versions without special cases.
 """
 
-import re
 import statistics
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -16,7 +16,8 @@ import psycopg
 from psycopg import Connection
 
 from blastradius.errors import BlastRadiusError
-from blastradius.scenario import Lock, QueryClass, Scenario, Step, Transaction
+from blastradius.migration import Batch, label
+from blastradius.scenario import FORMAT, Lock, QueryClass, Retry, Scenario, Step, Transaction
 from blastradius.shadow import cloned_database
 from blastradius.sqlsplit import parameter_count
 from blastradius.workload import LockMode, Query, Workload
@@ -27,12 +28,6 @@ MIN_WARMUP_MS = 1000
 
 type Relations = dict[int, str]
 type HeldLocks = set[tuple[int, str]]
-
-_BEGIN = re.compile(r"(BEGIN|START\s+TRANSACTION)(\s+(WORK|TRANSACTION))?", re.IGNORECASE)
-_COMMIT = re.compile(r"(COMMIT|END)(\s+(WORK|TRANSACTION))?", re.IGNORECASE)
-_TRANSACTION_CONTROL = re.compile(
-    r"(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|PREPARE\s+TRANSACTION)\b", re.IGNORECASE
-)
 
 
 class QueryFailed(BlastRadiusError):
@@ -48,36 +43,12 @@ class Capture:
     """Reasons by name, for sampled queries the shadow could not plan."""
 
 
-def group_transactions(statements: list[str], single_transaction: bool) -> list[list[str]]:
-    """Decide which statements commit together.
-
-    A BEGIN ... COMMIT around the whole script always means one transaction.
-    """
-    if not statements:
-        raise BlastRadiusError("the migration contains no statements")
-    if _BEGIN.fullmatch(statements[0]) and _COMMIT.fullmatch(statements[-1]):
-        statements, single_transaction = statements[1:-1], True
-    for statement in statements:
-        if _TRANSACTION_CONTROL.match(statement):
-            raise BlastRadiusError(
-                f"'{label(statement)}': transaction control is only supported "
-                "as a BEGIN ... COMMIT around the whole migration"
-            )
-    if single_transaction:
-        return [statements] if statements else []
-    return [[statement] for statement in statements]
-
-
-def label(statement: str, width: int = 72) -> str:
-    text = " ".join(statement.split())
-    return text if len(text) <= width else text[: width - 1] + "…"
-
-
 def capture(
     dsn: str,
     workload: Workload,
-    migration: list[list[str]],
+    migration: list[Batch],
     lock_timeout_ms: float | None = None,
+    retry: Retry | None = None,
 ) -> Capture:
     with (
         cloned_database(dsn) as clone,
@@ -96,7 +67,7 @@ def capture(
                 if query.executable or query.locks is not None:
                     raise
                 skipped[query.name] = str(error)
-        transactions = _capture_migration(connection, migration, relations, lock_timeout_ms)
+        transactions = _capture_migration(connection, clone, migration, relations, lock_timeout_ms)
         deadlock_timeout = _setting_ms(connection, "deadlock_timeout")
 
     warmup = workload.warmup_ms
@@ -112,6 +83,7 @@ def capture(
         )
         warmup = max(MIN_WARMUP_MS, longest, -earliest)
     scenario: Scenario = {
+        "format": FORMAT,
         "pools": workload.pools,
         "classes": classes,
         "migration": transactions,
@@ -119,6 +91,7 @@ def capture(
         "horizon_ms": workload.horizon_ms,
         "slo_ms": workload.slo_ms,
         "deadlock_timeout_ms": deadlock_timeout or 1000,
+        "retry": retry,
     }
     return Capture(scenario, queries, skipped)
 
@@ -150,13 +123,17 @@ def _user_relations(connection: Connection[Any]) -> Relations:
     return {oid: name for oid, name in rows}
 
 
-def _held_locks(connection: Connection[Any], relations: Relations) -> HeldLocks:
+def _held_locks(
+    connection: Connection[Any], relations: Relations, pid: int | None = None
+) -> HeldLocks:
+    """Relation locks of this session, or of another one."""
     rows = connection.execute(
         """
         SELECT relation, mode FROM pg_locks
-        WHERE pid = pg_backend_pid() AND locktype = 'relation' AND granted
+        WHERE pid = coalesce(%s, pg_backend_pid()) AND locktype = 'relation' AND granted
           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-        """
+        """,
+        [pid],
     )
     return {(oid, mode) for oid, mode in rows if oid in relations}
 
@@ -284,51 +261,126 @@ def _foreign_key_locks(
 
 def _capture_migration(
     connection: Connection[Any],
-    migration: list[list[str]],
+    clone: str,
+    migration: list[Batch],
     relations: Relations,
     lock_timeout_ms: float | None,
 ) -> list[Transaction]:
     if lock_timeout_ms is not None:
         set_lock_timeout(connection, lock_timeout_ms)
     transactions: list[Transaction] = []
-    for statements in migration:
-        steps: list[Step] = []
-        statement = ""
+    for batch in migration:
         try:
-            with connection.transaction():
-                held: HeldLocks = set()
-                for statement in statements:
-                    # Read first: the script may change lock_timeout as it goes.
-                    timeout = _setting_ms(connection, "lock_timeout")
-                    duration = _timed(connection, statement)
-                    now_held = _held_locks(connection, relations)
-                    steps.append(
-                        {
-                            "label": label(statement),
-                            "locks": _as_locks(now_held - held, relations),
-                            "duration_ms": duration,
-                            "lock_timeout_ms": timeout or None,
-                        }
-                    )
-                    held = now_held
-                statement = "COMMIT"
-                commit_started = time.perf_counter()
+            if batch.concurrent:
+                steps = _capture_concurrent(connection, clone, batch.statements[0], relations)
+            else:
+                steps = _capture_transaction(connection, batch.statements, relations)
         except psycopg.errors.ActiveSqlTransaction as error:
             raise BlastRadiusError(
-                f"'{label(statement)}' cannot run inside a transaction, so its locks cannot be "
-                "captured. CONCURRENTLY operations are not supported yet."
+                f"a statement cannot run inside a transaction and is not supported: {error}"
             ) from error
         except psycopg.Error as error:
-            raise BlastRadiusError(
-                f"migration failed on the shadow at '{label(statement)}': {error}"
-            ) from error
-        commit_ms = (time.perf_counter() - commit_started) * 1000
-        steps.append({"label": "COMMIT", "locks": [], "duration_ms": commit_ms})
+            raise BlastRadiusError(f"the migration failed on the shadow: {error}") from error
         transactions.append({"steps": steps})
     return transactions
 
 
-def set_lock_timeout(connection: Connection[Any], milliseconds: float) -> None:
-    connection.execute(
-        "SELECT set_config('lock_timeout', %s, false)", [f"{max(1, round(milliseconds))}ms"]
+def _capture_transaction(
+    connection: Connection[Any], statements: list[str], relations: Relations
+) -> list[Step]:
+    steps: list[Step] = []
+    with connection.transaction():
+        held: HeldLocks = set()
+        for statement in statements:
+            # Read first: the script may change lock_timeout as it goes.
+            timeout = _setting_ms(connection, "lock_timeout")
+            duration = _timed(connection, statement)
+            now_held = _held_locks(connection, relations)
+            steps.append(
+                {
+                    "label": label(statement),
+                    "locks": _as_locks(now_held - held, relations),
+                    "duration_ms": duration,
+                    "lock_timeout_ms": timeout or None,
+                }
+            )
+            held = now_held
+        commit_started = time.perf_counter()
+    commit_ms = (time.perf_counter() - commit_started) * 1000
+    steps.append({"label": "COMMIT", "locks": [], "duration_ms": commit_ms})
+    return steps
+
+
+def _capture_concurrent(
+    connection: Connection[Any], clone: str, statement: str, relations: Relations
+) -> list[Step]:
+    """Capture a command that commits as it goes, leaving no locks to read afterwards.
+
+    All of them wait for older transactions to end. A bystander transaction
+    makes that wait happen, and the locks are read while it lasts.
+    """
+    timeout = _setting_ms(connection, "lock_timeout")
+    set_lock_timeout(connection, 0)  # the bystander must not trigger it
+    errors: list[Exception] = []
+    finished_at = 0.0
+
+    def run() -> None:
+        nonlocal finished_at
+        try:
+            connection.execute(statement.encode())
+        except Exception as error:
+            errors.append(error)
+        finished_at = time.perf_counter()
+
+    worker = threading.Thread(target=run)
+    with psycopg.connect(clone) as bystander:
+        bystander.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        tables = _scalar(
+            bystander,
+            """
+            SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ')
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema'
+              AND n.nspname NOT LIKE 'pg\\_%'
+            """,
+        )
+        if tables:
+            bystander.execute(f"LOCK TABLE {tables} IN ACCESS SHARE MODE".encode())
+        pid = connection.info.backend_pid
+        started = time.perf_counter()
+        worker.start()
+        while worker.is_alive() and not _is_waiting(bystander, pid):
+            time.sleep(0.001)
+        paused = time.perf_counter()
+        held = _held_locks(bystander, relations, pid)
+        resumed = time.perf_counter()
+        bystander.rollback()
+        worker.join()
+    if errors:
+        raise errors[0]
+    set_lock_timeout(connection, timeout)
+
+    drops = statement.split(None, 1)[0].upper() == "DROP"
+    step: Step = {
+        "label": label(statement),
+        "locks": _as_locks(held, relations),
+        "duration_ms": max(0.0, paused - started + finished_at - resumed) * 1000,
+        "lock_timeout_ms": timeout or None,
+        # See DefineIndex, index_drop and ReindexRelationConcurrently.
+        "wait_for": {"lockers": "AccessExclusiveLock" if drops else "ShareLock"},
+    }
+    if drops:
+        return [step]
+    return [step, {**step, "locks": [], "duration_ms": 0, "wait_for": "transactions"}]
+
+
+def _is_waiting(connection: Connection[Any], pid: int) -> bool:
+    return bool(
+        _scalar(
+            connection, "SELECT EXISTS (SELECT FROM pg_locks WHERE pid = %s AND NOT granted)", pid
+        )
     )
+
+
+def set_lock_timeout(connection: Connection[Any], milliseconds: float) -> None:
+    connection.execute("SELECT set_config('lock_timeout', %s, false)", [f"{round(milliseconds)}ms"])

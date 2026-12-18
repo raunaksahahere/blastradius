@@ -14,6 +14,7 @@ from psycopg import AsyncConnection
 
 from blastradius.capture import Capture
 from blastradius.errors import BlastRadiusError
+from blastradius.migration import Batch
 from blastradius.scenario import Arrival, Record, Summary, schedule, summarize
 from blastradius.shadow import cloned_database
 
@@ -28,7 +29,7 @@ class Measurement:
 def measure(
     dsn: str,
     captured: Capture,
-    migration: list[list[str]],
+    migration: list[Batch],
     seed: int,
     lock_timeout_ms: float | None = None,
 ) -> Measurement:
@@ -48,7 +49,7 @@ def measure(
 
 class _Replay:
     def __init__(
-        self, captured: Capture, migration: list[list[str]], lock_timeout_ms: float | None
+        self, captured: Capture, migration: list[Batch], lock_timeout_ms: float | None
     ) -> None:
         self.queries = captured.queries
         self.scenario = captured.scenario
@@ -90,7 +91,7 @@ class _Replay:
             if self.lock_timeout_ms is not None:
                 await migrator.execute(
                     "SELECT set_config('lock_timeout', %s, false)",
-                    [f"{max(1, round(self.lock_timeout_ms))}ms"],
+                    [f"{round(self.lock_timeout_ms)}ms"],
                 )
             lead_ms = max(0.0, -arrivals[0]["at_ms"]) if arrivals else 0.0
             self.origin = time.perf_counter() + lead_ms / 1000
@@ -149,10 +150,11 @@ class _Replay:
         await self.sleep_until(0)
         outcome = "completed"
         try:
-            for statements in self.migration:
-                async with connection.transaction():
-                    for statement in statements:
-                        await connection.execute(statement.encode())
+            for batch in self.migration:
+                if batch.concurrent:
+                    await connection.execute(batch.statements[0].encode())
+                else:
+                    await self._run_transaction(connection, batch.statements)
         except psycopg.errors.LockNotAvailable:
             outcome = "lock_timeout"
         except psycopg.errors.DeadlockDetected:
@@ -160,3 +162,18 @@ class _Replay:
         except psycopg.Error as error:
             raise BlastRadiusError(f"migration failed during verification: {error}") from error
         return outcome, self.now_ms()
+
+    async def _run_transaction(self, connection: AsyncConnection, statements: list[str]) -> None:
+        retry = self.scenario["retry"]
+        retries_left = retry["attempts"] if retry else 0
+        while True:
+            try:
+                async with connection.transaction():
+                    for statement in statements:
+                        await connection.execute(statement.encode())
+                return
+            except psycopg.errors.LockNotAvailable:
+                if retry is None or not retries_left:
+                    raise
+                retries_left -= 1
+                await asyncio.sleep(retry["delay_ms"] / 1000)

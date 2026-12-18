@@ -1,6 +1,7 @@
 """Lock capture against a real PostgreSQL server."""
 
 import json
+import secrets
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 from blastradius import cli
 from blastradius.capture import capture
 from blastradius.errors import BlastRadiusError
+from blastradius.migration import Batch
 from blastradius.scenario import Scenario, Step
 from blastradius.workload import Workload
 
@@ -21,7 +23,7 @@ def workload(**query: object) -> Workload:
 
 
 def captured(dsn: str, *statements: str) -> Scenario:
-    return capture(dsn, workload(), [list(statements)]).scenario
+    return capture(dsn, workload(), [Batch(list(statements))]).scenario
 
 
 def locks(step: Step) -> dict[str, str]:
@@ -48,7 +50,7 @@ def test_dropping_a_foreign_key_locks_the_referenced_table(shadow: str) -> None:
 
 def test_insert_locks_the_referenced_table(shadow: str) -> None:
     sql = "INSERT INTO orders (customer_id, total_cents) VALUES (1, 1)"
-    scenario = capture(shadow, workload(sql=sql), [["SELECT 1"]]).scenario
+    scenario = capture(shadow, workload(sql=sql), [Batch(["SELECT 1"])]).scenario
     held = {(lock["relation"], lock["mode"]) for lock in scenario["classes"][0]["locks"]}
     assert ("public.orders", "RowExclusiveLock") in held
     assert ("public.customers", "RowShareLock") in held
@@ -66,14 +68,14 @@ def test_lock_timeout_set_by_the_migration_is_honoured(shadow: str) -> None:
     sql = ["SET LOCAL lock_timeout = '2s'", "ALTER TABLE orders ADD COLUMN a int"]
     steps = captured(shadow, *sql)["migration"][0]["steps"]
     assert [s.get("lock_timeout_ms") for s in steps] == [None, 2000, None]
-    override = capture(shadow, workload(), [sql[1:]], lock_timeout_ms=300).scenario
+    override = capture(shadow, workload(), [Batch(sql[1:])], lock_timeout_ms=300).scenario
     assert override["migration"][0]["steps"][0]["lock_timeout_ms"] == 300
 
 
 @pytest.mark.parametrize(
     ("sql", "message"),
     [
-        ("CREATE INDEX CONCURRENTLY ON orders (total_cents)", "CONCURRENTLY operations are not"),
+        ("VACUUM orders", "cannot run inside a transaction block"),
         ("ALTER TABLE nope ADD COLUMN a int", 'relation "nope" does not exist'),
     ],
 )
@@ -82,21 +84,25 @@ def test_migration_errors(shadow: str, sql: str, message: str) -> None:
         captured(shadow, sql)
 
 
-def test_shadow_is_untouched_and_clones_are_dropped(shadow: str) -> None:
-    def clones() -> set[str]:
-        with psycopg.connect(shadow) as connection:
-            rows = connection.execute("SELECT datname FROM pg_database").fetchall()
-        return {name for (name,) in rows}
+def test_shadow_is_untouched_and_clones_are_dropped(
+    shadow: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[str] = []
+    random_name = secrets.token_hex
 
-    before = clones()
+    def recording(size: int) -> str:
+        created.append(random_name(size))
+        return created[-1]
+
+    monkeypatch.setattr(secrets, "token_hex", recording)
     captured(shadow, "DROP TABLE orders")
     with pytest.raises(BlastRadiusError):
         captured(shadow, "SELECT 1/0")
-    # Other test processes may add databases meanwhile; ours must all be gone.
-    leftovers = {n for n in clones() - before if not n.startswith("blastradius_test_")}
     with psycopg.connect(shadow) as connection:
+        databases = connection.execute("SELECT datname FROM pg_database").fetchall()
         assert connection.execute("SELECT count(*) FROM orders").fetchone() == (20000,)
-    assert leftovers == set()
+    assert len(created) == 2
+    assert not any(suffix in name for (name,) in databases for suffix in created)
 
 
 def run_cli(monkeypatch: pytest.MonkeyPatch, *args: object) -> int:
@@ -144,7 +150,7 @@ def test_parameterised_queries_lock_what_execution_would(
     shadow: str, sql: str, expected: set[tuple[str, str]]
 ) -> None:
     load = workload(sql=sql, duration_ms=1)
-    held = capture(shadow, load, [["SELECT 1"]]).scenario["classes"][0]["locks"]
+    held = capture(shadow, load, [Batch(["SELECT 1"])]).scenario["classes"][0]["locks"]
     tables = {"public.orders", "public.customers", "public.products"}
     actual = {(lock["relation"], lock["mode"]) for lock in held if lock["relation"] in tables}
     assert actual == expected
@@ -160,7 +166,7 @@ def test_unplannable_sampled_query_is_skipped_and_reported(shadow: str) -> None:
             ],
         }
     )
-    result = capture(shadow, load, [["SELECT 1"]])
+    result = capture(shadow, load, [Batch(["SELECT 1"])])
     assert [c["name"] for c in result.scenario["classes"]] == ["good"]
     assert list(result.skipped) == ["bad"]
 
@@ -168,4 +174,31 @@ def test_unplannable_sampled_query_is_skipped_and_reported(shadow: str) -> None:
 def test_declared_locks_must_exist(shadow: str) -> None:
     load = workload(sql=None, locks={"public.nope": ["ShareLock"]}, duration_ms=1)
     with pytest.raises(BlastRadiusError, match=r"public\.nope"):
-        capture(shadow, load, [["SELECT 1"]])
+        capture(shadow, load, [Batch(["SELECT 1"])])
+
+
+@pytest.mark.parametrize(
+    ("sql", "waits"),
+    [
+        (
+            "CREATE INDEX CONCURRENTLY new ON orders (total_cents)",
+            [{"lockers": "ShareLock"}, "transactions"],
+        ),
+        ("REINDEX TABLE CONCURRENTLY orders", [{"lockers": "ShareLock"}, "transactions"]),
+        ("DROP INDEX CONCURRENTLY spare", [{"lockers": "AccessExclusiveLock"}]),
+    ],
+)
+def test_concurrent_commands(shadow: str, sql: str, waits: list[object]) -> None:
+    setup = Batch(["CREATE INDEX spare ON orders (total_cents)"])
+    migration = [setup, Batch([sql], concurrent=True)]
+    steps = capture(shadow, workload(), migration, 5000).scenario["migration"][1]["steps"]
+    assert [s.get("wait_for") for s in steps] == waits
+    assert locks(steps[0])["public.orders"] == "ShareUpdateExclusiveLock"
+    assert all(s.get("lock_timeout_ms") == 5000 for s in steps)
+    assert 0 < steps[0]["duration_ms"] < 2000
+
+
+def test_failing_concurrent_command_is_reported(shadow: str) -> None:
+    sql = "CREATE UNIQUE INDEX CONCURRENTLY ON orders (customer_id)"
+    with pytest.raises(BlastRadiusError, match="could not create unique index"):
+        capture(shadow, workload(), [Batch([sql], concurrent=True)])

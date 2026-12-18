@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 
-use crate::locks::{ActorId, LockMode, LockTable};
+use crate::locks::{Acquire, ActorId, LockMode, LockTable};
 use crate::metrics::{percentiles, summarize};
 use crate::model::*;
 use crate::schedule::schedule;
@@ -31,10 +31,15 @@ enum Event {
     DeadlockCheck(ActorId, u32),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
+enum Obstacle {
+    Lock(usize, LockMode),
+    Transactions(BTreeSet<ActorId>),
+}
+
+#[derive(Debug)]
 struct Wait {
-    relation: usize,
-    mode: LockMode,
+    obstacle: Obstacle,
     since: Micros,
 }
 
@@ -42,6 +47,8 @@ struct Wait {
 struct Actor {
     /// Locks of the current step acquired so far.
     acquired: usize,
+    /// Whether the current step has finished waiting for other transactions.
+    waited_for_others: bool,
     touched: Vec<usize>,
     waiting: Option<Wait>,
     wait_number: u32,
@@ -70,6 +77,11 @@ struct Engine<'a> {
     /// Current (transaction, step) of the migration.
     cursor: (usize, usize),
     outcome: Outcome,
+    retries: u32,
+    /// Retries used by the current transaction.
+    attempt: u32,
+    /// Requests that have a connection and have not finished.
+    running: BTreeSet<ActorId>,
     waits: Vec<MigrationWait>,
     now: Micros,
     events: BinaryHeap<Reverse<(Micros, u64, Event)>>,
@@ -130,6 +142,9 @@ impl<'a> Engine<'a> {
             migration,
             cursor: (0, 0),
             outcome: Outcome::Completed,
+            retries: 0,
+            attempt: 0,
+            running: BTreeSet::new(),
             waits: Vec::new(),
             now: 0,
             events: BinaryHeap::with_capacity(arrivals.len() + 16),
@@ -169,7 +184,7 @@ impl<'a> Engine<'a> {
                 Event::StepDone(actor) => self.step_done(actor),
                 Event::LockTimeout(actor, wait) => {
                     if self.still_in(actor, wait) {
-                        self.abort(actor, Outcome::LockTimeout);
+                        self.lock_timeout(actor);
                     }
                 }
                 Event::DeadlockCheck(actor, wait) => {
@@ -225,13 +240,25 @@ impl<'a> Engine<'a> {
 
     /// Takes the remaining locks of the current step, then runs it.
     fn advance(&mut self, actor: ActorId) {
+        if actor != MIGRATION {
+            self.running.insert(actor);
+        }
         while let Some((relation, mode)) = self.next_lock(actor) {
             self.actors[actor].touched.push(relation);
-            if !self.table.acquire(actor, relation, mode) {
-                self.start_waiting(actor, relation, mode);
-                return;
+            match self.table.acquire(actor, relation, mode) {
+                Acquire::Granted => self.actors[actor].acquired += 1,
+                Acquire::Queued => {
+                    return self.start_waiting(actor, Obstacle::Lock(relation, mode));
+                }
+                Acquire::Deadlock => return self.abort(actor, Outcome::Deadlock),
             }
-            self.actors[actor].acquired += 1;
+        }
+        if actor == MIGRATION && !self.actors[actor].waited_for_others {
+            self.actors[actor].waited_for_others = true;
+            let others = self.transactions_to_wait_for();
+            if !others.is_empty() {
+                return self.start_waiting(actor, Obstacle::Transactions(others));
+            }
         }
         let duration = if actor == MIGRATION {
             self.step().source.duration_ms
@@ -241,12 +268,40 @@ impl<'a> Engine<'a> {
         self.push(self.now + micros(duration), Event::StepDone(actor));
     }
 
-    fn start_waiting(&mut self, actor: ActorId, relation: usize, mode: LockMode) {
+    fn transactions_to_wait_for(&self) -> BTreeSet<ActorId> {
+        match self.step().source.wait_for {
+            None => BTreeSet::new(),
+            Some(WaitFor::Transactions) => self.running.clone(),
+            Some(WaitFor::Lockers(mode)) => self
+                .step()
+                .locks
+                .iter()
+                .flat_map(|&(relation, _)| self.table.blockers(MIGRATION, relation, mode))
+                .collect(),
+        }
+    }
+
+    /// Everyone the actor is directly waiting for, through locks actually held.
+    fn blockers(&self, actor: ActorId) -> Vec<ActorId> {
+        match self.actors[actor].waiting.as_ref().map(|w| &w.obstacle) {
+            None => Vec::new(),
+            Some(&Obstacle::Lock(relation, mode)) => self.table.blockers(actor, relation, mode),
+            Some(Obstacle::Transactions(others)) => others.iter().copied().collect(),
+        }
+    }
+
+    fn start_waiting(&mut self, actor: ActorId, obstacle: Obstacle) {
+        let lock = match obstacle {
+            Obstacle::Lock(relation, mode) => Some(LockRequest {
+                relation: self.relations[relation].to_owned(),
+                mode,
+            }),
+            Obstacle::Transactions(_) => None,
+        };
         let a = &mut self.actors[actor];
         a.wait_number += 1;
         a.waiting = Some(Wait {
-            relation,
-            mode,
+            obstacle,
             since: self.now,
         });
         let number = a.wait_number;
@@ -256,15 +311,13 @@ impl<'a> Engine<'a> {
         );
         if actor == MIGRATION {
             let names: BTreeSet<&str> = self
-                .table
-                .blockers(actor, relation, mode)
+                .blockers(actor)
                 .into_iter()
                 .map(|b| self.name_of(b))
                 .collect();
             self.waits.push(MigrationWait {
                 step: self.step().source.label.clone(),
-                relation: self.relations[relation].to_owned(),
-                mode,
+                lock,
                 waited_ms: 0.0,
                 blockers: names.into_iter().map(str::to_owned).collect(),
             });
@@ -288,18 +341,44 @@ impl<'a> Engine<'a> {
         if actor != MIGRATION {
             return self.finish(actor, true);
         }
-        self.actors[actor].acquired = 0;
+        self.reset_step();
         self.cursor.1 += 1;
         if self.cursor.1 < self.migration[self.cursor.0].len() {
             return self.advance(actor);
         }
         self.cursor = (self.cursor.0 + 1, 0);
+        self.attempt = 0;
         if self.cursor.0 < self.migration.len() {
             self.release_locks(actor);
             self.advance(actor);
         } else {
             self.finish(actor, true);
         }
+    }
+
+    fn reset_step(&mut self) {
+        let migration = &mut self.actors[MIGRATION];
+        migration.acquired = 0;
+        migration.waited_for_others = false;
+    }
+
+    fn lock_timeout(&mut self, actor: ActorId) {
+        let retries = self.scenario.retry.as_ref().map_or(0, |r| r.attempts);
+        let transaction = &self.migration[self.cursor.0];
+        // A failed CONCURRENTLY command leaves an invalid index behind, so
+        // repeating it as is would not work.
+        let repeatable = transaction.iter().all(|s| s.source.wait_for.is_none());
+        if !repeatable || self.attempt >= retries {
+            return self.abort(actor, Outcome::LockTimeout);
+        }
+        self.end_wait(actor);
+        self.attempt += 1;
+        self.retries += 1;
+        self.cursor.1 = 0;
+        self.reset_step();
+        self.release_locks(actor);
+        let delay = self.scenario.retry.as_ref().map_or(0.0, |r| r.delay_ms);
+        self.push(self.now + micros(delay), Event::StartMigration);
     }
 
     fn abort(&mut self, actor: ActorId, outcome: Outcome) {
@@ -315,6 +394,17 @@ impl<'a> Engine<'a> {
         self.release_locks(actor);
         if actor == MIGRATION {
             return;
+        }
+        self.running.remove(&actor);
+        if let Some(Wait {
+            obstacle: Obstacle::Transactions(others),
+            ..
+        }) = &mut self.actors[MIGRATION].waiting
+            && others.remove(&actor)
+            && others.is_empty()
+        {
+            self.end_wait(MIGRATION);
+            self.advance(MIGRATION);
         }
         let pool = &mut self.pools[self.class_pool[self.arrivals[actor - 1].class]];
         match pool.queue.pop_front() {
@@ -341,15 +431,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether the actor is, through locks actually held, waiting on itself.
     fn in_deadlock(&self, start: ActorId) -> bool {
         let mut seen = BTreeSet::new();
         let mut stack = vec![start];
         while let Some(actor) = stack.pop() {
-            let Some(wait) = self.actors[actor].waiting else {
-                continue;
-            };
-            for blocker in self.table.blockers(actor, wait.relation, wait.mode) {
+            for blocker in self.blockers(actor) {
                 if blocker == start {
                     return true;
                 }
@@ -389,6 +475,7 @@ impl<'a> Engine<'a> {
                 duration_ms: self.actors[MIGRATION]
                     .finished
                     .map_or(0.0, |(at, _)| millis(at)),
+                retries: self.retries,
                 waits: self.waits,
             },
             pool_exhausted_ms: self
@@ -414,6 +501,28 @@ pub fn simulate(scenario: &Scenario, seed: u64) -> Result<SimulationReport, Stri
     Ok(run(scenario, seed))
 }
 
+struct SeedOutcome {
+    seed: u64,
+    stall_ms: f64,
+    impacted: f64,
+    failed: f64,
+    migration_ms: f64,
+    completed: bool,
+}
+
+impl SeedOutcome {
+    fn of(report: &SimulationReport) -> Self {
+        Self {
+            seed: report.seed,
+            stall_ms: report.summary.stall_ms,
+            impacted: report.summary.impacted as f64,
+            failed: report.summary.failed as f64,
+            migration_ms: report.migration.duration_ms,
+            completed: report.migration.outcome == Outcome::Completed,
+        }
+    }
+}
+
 /// Simulates seeds `first_seed..first_seed + runs`.
 pub fn monte_carlo(
     scenario: &Scenario,
@@ -421,33 +530,46 @@ pub fn monte_carlo(
     runs: usize,
 ) -> Result<MonteCarloReport, String> {
     scenario.validate()?;
-    let reports = (0..runs as u64).map(|i| run(scenario, first_seed.wrapping_add(i)));
-    let (mut stall, mut impacted, mut failed) = (Vec::new(), Vec::new(), Vec::new());
-    let mut migration_failures = 0;
-    let mut worst: Option<SimulationReport> = None;
-    for r in reports {
-        stall.push(r.summary.stall_ms);
-        impacted.push(r.summary.impacted as f64);
-        failed.push(r.summary.failed as f64);
-        migration_failures += usize::from(r.migration.outcome != Outcome::Completed);
-        if worst
-            .as_ref()
-            .is_none_or(|w| r.summary.stall_ms > w.summary.stall_ms)
-        {
-            worst = Some(r);
-        }
-    }
-    let worst = worst.ok_or("runs must be at least 1")?;
+    let seeds: Vec<u64> = (0..runs as u64)
+        .map(|i| first_seed.wrapping_add(i))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let outcomes: Vec<SeedOutcome> = std::thread::scope(|scope| {
+        let workers: Vec<_> = seeds
+            .chunks(runs.div_ceil(threads).max(1))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&seed| SeedOutcome::of(&run(scenario, seed)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("simulation panicked"))
+            .collect()
+    });
+    // The first of equals, so the answer does not depend on the thread count.
+    let worst = outcomes
+        .iter()
+        .rev()
+        .max_by(|a, b| a.stall_ms.total_cmp(&b.stall_ms))
+        .ok_or("runs must be at least 1")?;
+    let worst = run(scenario, worst.seed);
+    let column = |f: fn(&SeedOutcome) -> f64| percentiles(outcomes.iter().map(f).collect());
     let baseline = Scenario {
         migration: Vec::new(),
         ..scenario.clone()
     };
     Ok(MonteCarloReport {
         runs,
-        stall_ms: percentiles(stall),
-        impacted: percentiles(impacted),
-        failed: percentiles(failed),
-        migration_failures,
+        stall_ms: column(|o| o.stall_ms),
+        impacted: column(|o| o.impacted),
+        failed: column(|o| o.failed),
+        migration_failures: outcomes.iter().filter(|o| !o.completed).count(),
+        migration_ms: column(|o| o.migration_ms),
         baseline_impacted: run(&baseline, worst.seed).summary.impacted,
         worst,
     })

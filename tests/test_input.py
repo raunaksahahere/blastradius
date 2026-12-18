@@ -3,8 +3,8 @@
 from pathlib import Path
 
 import pytest
-from blastradius.capture import group_transactions
 from blastradius.errors import BlastRadiusError
+from blastradius.migration import Batch, plan_batches
 from blastradius.scenario import Scenario, monte_carlo, simulate, with_lock_timeout
 from blastradius.workload import load_workload
 
@@ -39,18 +39,38 @@ def test_bad_workload(tmp_path: Path, query: str, message: str) -> None:
         load_workload(path)
 
 
-def test_transaction_grouping() -> None:
-    assert group_transactions(["A", "B"], True) == [["A", "B"]]
-    assert group_transactions(["A", "B"], False) == [["A"], ["B"]]
-    assert group_transactions(["begin", "A", "B", "Commit"], False) == [["A", "B"]]
+def test_batches() -> None:
+    assert plan_batches(["A", "B"], True) == [Batch(["A", "B"])]
+    assert plan_batches(["A", "B"], False) == [Batch(["A"]), Batch(["B"])]
+    assert plan_batches(["begin", "A", "B", "Commit"], False) == [Batch(["A", "B"])]
     with pytest.raises(BlastRadiusError, match="transaction control"):
-        group_transactions(["A", "COMMIT", "B"], True)
+        plan_batches(["A", "COMMIT", "B"], True)
     with pytest.raises(BlastRadiusError, match="no statements"):
-        group_transactions([], True)
+        plan_batches([], True)
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("CREATE INDEX CONCURRENTLY i ON t (a)", True),
+        ("create unique index\nconcurrently if not exists i on t (a)", True),
+        ("DROP INDEX CONCURRENTLY i", True),
+        ("REINDEX (VERBOSE) TABLE CONCURRENTLY t", True),
+        ("CREATE INDEX i ON t (a)", False),
+        ('CREATE INDEX "CONCURRENTLY" ON t (a)', False),
+        ("REFRESH MATERIALIZED VIEW CONCURRENTLY v", False),  # an ordinary statement
+    ],
+)
+def test_concurrent_statements_get_their_own_batch(statement: str, expected: bool) -> None:
+    assert plan_batches([statement], True) == [Batch([statement], concurrent=expected)]
+    if expected:
+        with pytest.raises(BlastRadiusError, match="cannot run inside a transaction"):
+            plan_batches([statement, "SELECT 1"], True)
 
 
 def scenario() -> Scenario:
     return {
+        "format": 1,
         "pools": {"app": 1},
         "classes": [
             {
@@ -78,6 +98,7 @@ def scenario() -> Scenario:
         "horizon_ms": 1000,
         "slo_ms": 100,
         "deadlock_timeout_ms": 1000,
+        "retry": None,
     }
 
 

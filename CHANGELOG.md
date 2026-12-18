@@ -6,6 +6,29 @@ release may change the command line and the file formats.
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-19
+
+### Added
+
+- `CREATE INDEX`, `DROP INDEX` and `REINDEX` with `CONCURRENTLY`, including the
+  transactions they wait for.
+- `--retries` and `--retry-delay-ms`: retry a transaction that hits
+  `lock_timeout`, in predictions and in `verify`.
+- Conformance test that runs random lock traffic through the simulator and a
+  real server in lockstep.
+- Predicted migration time.
+
+### Changed
+
+- Scenario files have a `format` version. Files saved by earlier releases must
+  be captured again.
+- Simulations use all CPU cores.
+
+### Fixed
+
+- Deadlocks that PostgreSQL detects without waiting for `deadlock_timeout` are
+  now detected at once.
+
 ## [0.0.2] - 2026-12-19
 
 ### Added

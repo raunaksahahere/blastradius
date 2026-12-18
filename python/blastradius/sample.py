@@ -23,8 +23,8 @@ import yaml
 from psycopg import Connection, sql
 
 from blastradius import __version__
-from blastradius.capture import label
 from blastradius.errors import BlastRadiusError
+from blastradius.migration import label
 from blastradius.shadow import require_supported_version
 from blastradius.sqlsplit import split_statements
 

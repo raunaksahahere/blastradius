@@ -8,6 +8,7 @@ import psycopg
 import pytest
 from blastradius.capture import capture
 from blastradius.errors import BlastRadiusError
+from blastradius.migration import Batch
 from blastradius.sample import sample
 from blastradius.scenario import monte_carlo
 from blastradius.workload import load_workload
@@ -65,7 +66,7 @@ def test_sampled_workload_reproduces_the_traffic(live: str, tmp_path: Path) -> N
     assert idle.rate_per_sec * idle.duration_ms / 1000 == pytest.approx(1, abs=0.05)
 
     # The sample is enough to predict that the migration gets stuck behind it.
-    captured = capture(live, workload, [["ALTER TABLE orders ADD COLUMN note text"]])
+    captured = capture(live, workload, [Batch(["ALTER TABLE orders ADD COLUMN note text"])])
     assert captured.skipped == {}
     worst = monte_carlo(captured.scenario, 0, 50)["worst"]
     assert worst["migration"]["waits"][0]["blockers"] == ["long_transaction_1"]

@@ -11,6 +11,7 @@ fn lock(relation: &str, mode: &str) -> Value {
 /// An 8s report is 1s in when an instant ALTER arrives; checkout runs at t=2s.
 fn slow_report() -> Value {
     json!({
+        "format": 1,
         "pools": {"app": 2, "analytics": 1},
         "classes": [
             {"name": "report", "pool": "analytics", "at_ms": [-1000.0], "duration_ms": 8000.0,
@@ -134,6 +135,68 @@ fn invalid_input_is_rejected() {
     v["classes"][0]["pool"] = json!("nope");
     assert!(simulate(&parse(v), 0).unwrap_err().contains("unknown pool"));
     let mut v = slow_report();
+    v["format"] = json!(99);
+    assert!(simulate(&parse(v), 0).unwrap_err().contains("format 99"));
+    let mut v = slow_report();
     v["classes"][0]["duration_ms"] = json!(-1.0);
     assert!(simulate(&parse(v), 0).is_err());
+}
+
+#[test]
+fn retries_wait_out_the_blocker_in_short_stalls() {
+    let mut v = slow_report();
+    v["migration"][0]["steps"][0]["lock_timeout_ms"] = json!(500.0);
+    v["retry"] = json!({"attempts": 10, "delay_ms": 1000.0});
+    let r = simulate(&parse(v.clone()), 0).unwrap();
+    // Attempts at 0, 1500, ... 6000, 7500. The report ends at 7000.
+    assert_eq!(
+        (r.migration.outcome, r.migration.retries),
+        (Outcome::Completed, 5)
+    );
+    assert_eq!(r.migration.duration_ms, 7505.0);
+    assert_eq!(
+        r.summary.max_delay_ms, 0.0,
+        "checkout at 2000 falls between attempts"
+    );
+
+    v["retry"]["attempts"] = json!(2);
+    let r = simulate(&parse(v), 0).unwrap();
+    assert_eq!(
+        (r.migration.outcome, r.migration.retries),
+        (Outcome::LockTimeout, 2)
+    );
+}
+
+#[test]
+fn concurrent_index_waits_without_blocking_anyone() {
+    let mut v = slow_report();
+    v["migration"] = json!([{"steps": [
+        {"label": "CIC", "locks": [lock("orders", "ShareUpdateExclusive")], "duration_ms": 100.0,
+         "wait_for": {"lockers": "ShareLock"}},
+        {"label": "CIC", "locks": [], "duration_ms": 0.0, "wait_for": "transactions"},
+    ]}]);
+    let r = simulate(&parse(v.clone()), 0).unwrap();
+    assert_eq!(r.summary.impacted, 0);
+    // The report only reads, so the build starts at once; then it waits it out.
+    assert_eq!(r.migration.duration_ms, 7000.0);
+    assert_eq!(r.migration.waits.len(), 1);
+    assert_eq!(r.migration.waits[0].lock, None);
+    assert_eq!(r.migration.waits[0].blockers, ["report"]);
+
+    v["classes"][0]["locks"] = json!([lock("orders", "RowExclusive")]);
+    assert_eq!(
+        simulate(&parse(v.clone()), 0)
+            .unwrap()
+            .migration
+            .duration_ms,
+        7100.0
+    );
+
+    v["migration"][0]["steps"][0]["lock_timeout_ms"] = json!(500.0);
+    v["retry"] = json!({"attempts": 5, "delay_ms": 0.0});
+    let r = simulate(&parse(v), 0).unwrap();
+    assert_eq!(
+        (r.migration.outcome, r.migration.retries),
+        (Outcome::LockTimeout, 0)
+    );
 }

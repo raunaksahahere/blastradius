@@ -1,8 +1,9 @@
 """Plain-text reports."""
 
-from blastradius.scenario import MonteCarlo, Scenario, Simulation, Summary
+from blastradius.scenario import MonteCarlo, Scenario, Simulation, Summary, Wait
 from blastradius.verify import Measurement
 
+MAX_WAITS = 3
 _BARS = " ▁▂▃▄▅▆▇█"
 
 
@@ -20,17 +21,25 @@ def _mode(mode: str) -> str:
     return mode.removesuffix("Lock")
 
 
+def _wait(wait: Wait) -> str:
+    waited = duration(wait["waited_ms"])
+    blockers = ", ".join(wait["blockers"]) or "queued requests"
+    if lock := wait["lock"]:
+        wanted = f"{_mode(lock['mode'])} on {lock['relation']}, blocked by {blockers}"
+        return f"waited {waited} for {wanted}"
+    return f"waited {waited} for older transactions to end: {blockers}"
+
+
 def _migration(simulation: Simulation) -> list[str]:
     migration = simulation["migration"]
     outcome = migration["outcome"].replace("_", " ")
     lines = [f"Migration: {outcome} after {duration(migration['duration_ms'])}"]
-    for wait in migration["waits"]:
-        blockers = ", ".join(wait["blockers"]) or "queued requests"
-        lines += [
-            f"  {wait['step']}",
-            f"    waited {duration(wait['waited_ms'])} for {_mode(wait['mode'])} "
-            f"on {wait['relation']}, blocked by {blockers}",
-        ]
+    if migration["retries"]:
+        lines[0] += f", {migration['retries']} retries"
+    for wait in migration["waits"][:MAX_WAITS]:
+        lines += [f"  {wait['step']}", f"    {_wait(wait)}"]
+    if (hidden := len(migration["waits"]) - MAX_WAITS) > 0:
+        lines.append(f"  and {hidden} more waits")
     return lines
 
 
@@ -74,6 +83,7 @@ def prediction(scenario: Scenario, result: MonteCarlo) -> str:
         f"  median {duration(stall['p50'])}   p95 {duration(stall['p95'])}"
         f"   worst {duration(stall['max'])}",
     ]
+    lines.append(f"  migration takes {duration(result['migration_ms']['p50'])} (median)")
     if result["migration_failures"]:
         lines.append(f"  migration aborted in {result['migration_failures']} of them")
     if summary["impacted"]:

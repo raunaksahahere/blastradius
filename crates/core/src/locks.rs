@@ -126,6 +126,14 @@ impl Lock {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Acquire {
+    Granted,
+    Queued,
+    /// Waiting would deadlock with a request already in the queue.
+    Deadlock,
+}
+
 /// All relation locks, indexed by a dense relation id.
 #[derive(Debug)]
 pub struct LockTable {
@@ -139,22 +147,26 @@ impl LockTable {
         }
     }
 
-    /// Returns true if granted now; otherwise the actor is queued.
-    pub fn acquire(&mut self, actor: ActorId, relation: usize, mode: LockMode) -> bool {
+    pub fn acquire(&mut self, actor: ActorId, relation: usize, mode: LockMode) -> Acquire {
         let lock = &mut self.locks[relation];
         if lock.held_by(actor) & mode.bit() != 0 {
-            return true;
+            return Acquire::Granted;
         }
         let position = lock.queue_position(actor);
+        if let Some(waiter) = lock.queue.get(position)
+            && lock.held_by(waiter.actor) & mode.conflict_mask() != 0
+        {
+            return Acquire::Deadlock;
+        }
         let ahead = lock.queue[..position]
             .iter()
             .fold(0, |mask, w| mask | w.mode.bit());
         if mode.conflict_mask() & ahead == 0 && !lock.blocked_by_holder(actor, mode) {
             lock.grant(actor, mode);
-            return true;
+            return Acquire::Granted;
         }
         lock.queue.insert(position, Waiter { actor, mode });
-        false
+        Acquire::Queued
     }
 
     /// Drops an actor's hold on a relation and any wait for it. Returns the
@@ -179,6 +191,7 @@ impl LockTable {
 
 #[cfg(test)]
 mod tests {
+    use super::Acquire::*;
     use super::LockMode::*;
     use super::*;
 
@@ -200,10 +213,11 @@ mod tests {
     #[test]
     fn reader_queues_behind_waiting_access_exclusive() {
         let mut t = LockTable::new(1);
-        assert!(t.acquire(1, 0, AccessShare));
-        assert!(!t.acquire(0, 0, AccessExclusive));
-        assert!(
-            !t.acquire(2, 0, AccessShare),
+        assert_eq!(t.acquire(1, 0, AccessShare), Granted);
+        assert_eq!(t.acquire(0, 0, AccessExclusive), Queued);
+        assert_eq!(
+            t.acquire(2, 0, AccessShare),
+            Queued,
             "compatible with the holder, but not the queue"
         );
         assert_eq!(t.release(1, 0), vec![0]);
@@ -225,17 +239,27 @@ mod tests {
         let mut t = LockTable::new(1);
         t.acquire(1, 0, AccessShare);
         t.acquire(0, 0, AccessExclusive);
-        assert!(t.acquire(1, 0, RowExclusive));
+        assert_eq!(t.acquire(1, 0, RowExclusive), Granted);
     }
 
     #[test]
     fn waiter_compatible_with_those_ahead_is_granted_first() {
         let mut t = LockTable::new(1);
         t.acquire(1, 0, RowExclusive);
-        assert!(!t.acquire(2, 0, Share));
-        assert!(
+        assert_eq!(t.acquire(2, 0, Share), Queued);
+        assert_eq!(
             t.acquire(3, 0, AccessShare),
+            Granted,
             "Share and AccessShare are compatible"
         );
+    }
+
+    #[test]
+    fn two_holders_upgrading_past_each_other_deadlock_at_once() {
+        let mut t = LockTable::new(1);
+        t.acquire(0, 0, AccessShare);
+        t.acquire(1, 0, AccessShare);
+        assert_eq!(t.acquire(0, 0, AccessExclusive), Queued);
+        assert_eq!(t.acquire(1, 0, AccessExclusive), Deadlock);
     }
 }

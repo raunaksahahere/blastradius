@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import cast
 
 from blastradius import __version__, report
-from blastradius.capture import capture, group_transactions
+from blastradius.capture import capture
 from blastradius.errors import BlastRadiusError
+from blastradius.migration import plan_batches
 from blastradius.sample import sample
-from blastradius.scenario import Scenario, monte_carlo, simulate, with_lock_timeout
+from blastradius.scenario import Retry, Scenario, monte_carlo, simulate, with_lock_timeout
 from blastradius.sqlsplit import split_statements
 from blastradius.verify import measure
 from blastradius.workload import load_workload
@@ -46,6 +47,14 @@ def _parser() -> argparse.ArgumentParser:
     timeout = argparse.ArgumentParser(add_help=False)
     timeout.add_argument(
         "--lock-timeout-ms", type=_positive, help="run the migration with this lock_timeout"
+    )
+    timeout.add_argument(
+        "--retries",
+        type=_natural,
+        help="retry a transaction this many times when it hits lock_timeout (default: 0)",
+    )
+    timeout.add_argument(
+        "--retry-delay-ms", type=_positive, default=1000, help="pause before a retry (default 1000)"
     )
     seeded = argparse.ArgumentParser(add_help=False)
     seeded.add_argument("--seed", type=_natural, default=0, help="first random seed (default: 0)")
@@ -136,6 +145,12 @@ def _predict(args: argparse.Namespace, scenario: Scenario) -> int:
     return 0
 
 
+def _retry(args: argparse.Namespace) -> Retry | None:
+    if not args.retries:
+        return None
+    return {"attempts": args.retries, "delay_ms": args.retry_delay_ms}
+
+
 def _tell(message: str) -> None:
     print(message, file=sys.stderr)
 
@@ -160,13 +175,15 @@ def _run(args: argparse.Namespace) -> int:
             raise BlastRadiusError(f"{args.scenario} is not valid JSON: {error}") from error
         if args.lock_timeout_ms is not None:
             scenario = with_lock_timeout(scenario, args.lock_timeout_ms)
+        if args.retries is not None:
+            scenario = {**scenario, "retry": _retry(args)}
         return _predict(args, scenario)
 
     if not args.dsn:
         raise BlastRadiusError("no shadow database: pass --dsn or set BLASTRADIUS_DSN")
     workload = load_workload(args.workload)
-    migration = group_transactions(split_statements(_read(args.migration)), not args.autocommit)
-    captured = capture(args.dsn, workload, migration, args.lock_timeout_ms)
+    migration = plan_batches(split_statements(_read(args.migration)), not args.autocommit)
+    captured = capture(args.dsn, workload, migration, args.lock_timeout_ms, _retry(args))
     for reason in captured.skipped.values():
         _tell(f"warning: ignored, {reason}")
     if args.command == "check":
