@@ -1,0 +1,144 @@
+# blastradius
+
+**Predict the outage a PostgreSQL migration will cause before you run it.**
+
+`ALTER TABLE ... ADD COLUMN` takes a few milliseconds. It can still take your
+application down. If a slow report is reading the table, the `ALTER` waits for
+it, and every later query on that table queues behind the `ALTER`. Those queries
+hold their connections, the pool runs dry, and pages that never touch the table
+stop loading too.
+
+Migration linters check the SQL. They cannot see this, because it depends on
+your traffic. blastradius measures the locks your migration and queries really
+take, then simulates the lock queue and the connection pools.
+
+```console
+$ blastradius check migration.sql --workload workload.yaml
+Locks taken by the migration
+  AccessExclusive      public.orders                ALTER TABLE orders ADD COLUMN note text
+
+Predicted stall over 200 simulated runs
+  median 5.0s   p95 5.0s   worst 5.0s
+
+Worst case (seed 178)
+Migration: completed after 5.0s
+  ALTER TABLE orders ADD COLUMN note text
+    waited 5.0s for AccessExclusive on public.orders, blocked by sales_report
+Requests: 406 of 1042 delayed by more than 250ms or failed
+  query          requests  impacted  failed  max delay
+  checkout            187        72       0       4.9s
+  order_history       343       139       0       5.0s
+  product_page        511       195       0       4.8s
+  sales_report          1         0       0        0ms
+Overdue requests over time (peak 403)
+  |      ▁▁▁▂▂▂▃▃▄▄▅▅▅▅▆▆▇▇▇███                                |
+  -1.0s to 12.0s, migration starts at 0
+Pool 'app' had no free connection for 4.8s
+```
+
+`product_page` never reads `orders`. It stalls because the pool is empty.
+
+## Is the prediction right?
+
+`blastradius verify` runs the same traffic and the real migration against a real
+PostgreSQL server and compares:
+
+```console
+$ blastradius verify migration.sql --workload workload.yaml
+Prediction against real PostgreSQL (seed 0)
+                        predicted     measured
+  stall                      5.0s         5.0s
+  longest delay              5.0s         5.0s
+  impacted requests           377          378
+  failed requests               0            0
+  migration             completed    completed
+  migration time             5.0s         5.0s
+  predicted |      ▁▁▁▁▂▂▂▃▃▄▄▄▅▅▆▆▇▇▇███                                |
+  measured  |      ▁▁▁▁▂▂▂▃▃▄▄▄▅▅▆▆▇▇▇███                                |
+```
+
+The test suite makes the same comparison for four situations (lock queue, pool
+exhaustion, `lock_timeout`, write-only blocking) and fails if they drift apart.
+It passes on PostgreSQL 16, 17 and 18. These are small synthetic workloads; see
+[Limitations](#limitations).
+
+## Try it
+
+Needs Rust 1.88+, [uv](https://docs.astral.sh/uv/) and Docker.
+
+```sh
+uv sync
+docker compose up -d --wait
+export BLASTRADIUS_DSN=postgresql://postgres:postgres@127.0.0.1:54329/shop
+
+cd examples/orders
+uv run blastradius check  migration.sql -w workload.yaml --save scenario.json
+uv run blastradius verify migration.sql -w workload.yaml
+
+# What if? A saved scenario needs no database.
+uv run blastradius simulate scenario.json --lock-timeout-ms 500
+```
+
+## Use it on your project
+
+1. **Shadow database.** Restore a recent copy of production somewhere else.
+   Its size matters: that is where statement durations are measured.
+   blastradius works on a temporary clone of it and never modifies the shadow
+   itself. The role needs `CREATEDB`, and nothing else may be connected.
+2. **Workload.** List your main queries, their rates and pools, and above all
+   the slow ones. `pg_stat_statements` has the numbers. See
+   [`examples/orders/workload.yaml`](examples/orders/workload.yaml).
+3. **CI.** Set a budget. `check` exits with 1 when the p95 stall exceeds it,
+   and with 2 on errors.
+
+   ```sh
+   blastradius check migration.sql -w workload.yaml --max-stall-ms 1000
+   ```
+
+| Workload field | Meaning |
+|---|---|
+| `pools` | Pool names and sizes |
+| `slo_ms` | Extra latency that counts as impacted (250) |
+| `horizon_ms` | Length of traffic after the migration starts (30000) |
+| `warmup_ms` | Length of traffic before it starts (automatic) |
+| `queries[].sql` | One statement; it runs on the clone, then rolls back |
+| `queries[].pool` | Pool it uses (`app`) |
+| `queries[].rate_per_sec` | Average rate of randomly timed arrivals |
+| `queries[].at_ms` | Arrivals at exact times; negative is before the migration |
+| `queries[].duration_ms` | Measured on the shadow when omitted |
+| `queries[].distribution` | `fixed` or `exponential` |
+
+By default the migration runs in one transaction. Use `--autocommit` if your
+migration tool commits after each statement.
+
+## Limitations
+
+- `CONCURRENTLY` operations are rejected, not guessed at.
+- Only relation locks are modelled. Row locks and advisory locks are not.
+- CPU and I/O contention are not modelled, so recovery after a long stall may
+  be slower than predicted.
+- It predicts stalls, not broken queries. If you drop a column that is still in
+  use, `verify` shows failures that `check` does not.
+- `pg_locks` does not show the order in which one statement takes several
+  locks. blastradius assumes strongest first.
+- A prediction is only as good as the workload file. A report you leave out
+  cannot block anything.
+
+## How it works
+
+Python captures and verifies; a deterministic Rust engine simulates. See
+[docs/architecture.md](docs/architecture.md).
+
+## Development
+
+```sh
+cargo test -p blastradius-core
+BLASTRADIUS_TEST_DSN=postgresql://postgres:postgres@127.0.0.1:54329/postgres uv run pytest
+```
+
+Tests that need PostgreSQL are skipped when the variable is not set.
+Versions follow [SemVer](https://semver.org); see the [changelog](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,20 @@
+[package]
+name = "blastradius-python"
+description = "Python bindings for blastradius-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+# No Rust tests here; the bindings are covered by the Python suite.
+test = false
+doctest = false
+
+[dependencies]
+blastradius-core = { path = "../core" }
+pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
+serde.workspace = true
+serde_json.workspace = true

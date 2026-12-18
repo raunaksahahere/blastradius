@@ -1,0 +1,27 @@
+# A small shop. pg_sleep stands in for the work a larger dataset would cause.
+pools:
+  app: 10
+  analytics: 2
+
+slo_ms: 250
+horizon_ms: 12000
+
+queries:
+  - name: checkout
+    sql: INSERT INTO orders (customer_id, total_cents) VALUES (42, 1999)
+    rate_per_sec: 15
+
+  - name: order_history
+    sql: SELECT * FROM orders WHERE customer_id = 42 ORDER BY id DESC LIMIT 20
+    rate_per_sec: 25
+
+  # Never touches orders. It stalls anyway, once the pool runs dry.
+  - name: product_page
+    sql: SELECT * FROM products WHERE id = 7
+    rate_per_sec: 40
+
+  - name: sales_report
+    sql: SELECT sum(total_cents), pg_sleep(6) FROM orders
+    pool: analytics
+    at_ms: [-1000]
+    duration_ms: 6000

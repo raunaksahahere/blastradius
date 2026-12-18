@@ -1,0 +1,157 @@
+"""Command line interface."""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import cast
+
+from blastradius import __version__, report
+from blastradius.capture import capture, group_transactions
+from blastradius.errors import BlastRadiusError
+from blastradius.scenario import Scenario, monte_carlo, simulate, with_lock_timeout
+from blastradius.sqlsplit import split_statements
+from blastradius.verify import measure
+from blastradius.workload import load_workload
+
+OVER_BUDGET = 1
+FAILED = 2
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="blastradius",
+        description="Predict the outage a PostgreSQL migration will cause before you run it.",
+        epilog="Exit status: 0 ok, 1 predicted stall over --max-stall-ms, 2 error.",
+    )
+    parser.add_argument("--version", action="version", version=f"blastradius {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    database = argparse.ArgumentParser(add_help=False)
+    database.add_argument("migration", type=Path, help="SQL migration file")
+    database.add_argument("-w", "--workload", type=Path, required=True, help="workload YAML file")
+    database.add_argument(
+        "--dsn",
+        default=os.environ.get("BLASTRADIUS_DSN"),
+        help="shadow database; it is cloned, never modified (default: $BLASTRADIUS_DSN)",
+    )
+    database.add_argument(
+        "--autocommit",
+        action="store_true",
+        help="commit after every statement instead of once at the end",
+    )
+
+    timeout = argparse.ArgumentParser(add_help=False)
+    timeout.add_argument(
+        "--lock-timeout-ms", type=_positive, help="run the migration with this lock_timeout"
+    )
+    seeded = argparse.ArgumentParser(add_help=False)
+    seeded.add_argument("--seed", type=_natural, default=0, help="first random seed (default: 0)")
+
+    runs = argparse.ArgumentParser(add_help=False)
+    runs.add_argument(
+        "--runs", type=_positive_int, default=200, help="runs to simulate (default: 200)"
+    )
+    runs.add_argument(
+        "--max-stall-ms", type=_positive, help="exit with status 1 if the p95 stall exceeds this"
+    )
+    runs.add_argument("--json", action="store_true", help="print the full result as JSON")
+
+    check = commands.add_parser(
+        "check", parents=[database, timeout, seeded, runs], help="capture and simulate"
+    )
+    check.add_argument("--save", type=Path, help="also write the captured scenario here")
+    simulation = commands.add_parser(
+        "simulate", parents=[timeout, seeded, runs], help="simulate a saved scenario, no database"
+    )
+    simulation.add_argument("scenario", type=Path, help="file written by check --save")
+    commands.add_parser(
+        "verify",
+        parents=[database, timeout, seeded],
+        help="run workload and migration on a real clone and compare with the prediction",
+    )
+    return parser
+
+
+def _positive(text: str) -> float:
+    value = float(text)
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _natural(text: str) -> int:
+    value = int(text)
+    if not 0 <= value < 2**64:
+        raise argparse.ArgumentTypeError("must be between 0 and 2^64 - 1")
+    return value
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text()
+    except OSError as error:
+        raise BlastRadiusError(f"cannot read {path}: {error.strerror}") from error
+
+
+def _predict(args: argparse.Namespace, scenario: Scenario) -> int:
+    result = monte_carlo(scenario, args.seed, args.runs)
+    if args.json:
+        print(json.dumps({"version": __version__, "scenario": scenario, "result": result}))
+    else:
+        print(report.locks(scenario), report.prediction(scenario, result), sep="\n\n")
+    if args.max_stall_ms is not None and result["stall_ms"]["p95"] > args.max_stall_ms:
+        print(
+            f"\np95 stall {report.duration(result['stall_ms']['p95'])} exceeds the budget of "
+            f"{report.duration(args.max_stall_ms)}",
+            file=sys.stderr,
+        )
+        return OVER_BUDGET
+    return 0
+
+
+def _run(args: argparse.Namespace) -> int:
+    if args.command == "simulate":
+        try:
+            scenario = cast(Scenario, json.loads(_read(args.scenario)))
+        except json.JSONDecodeError as error:
+            raise BlastRadiusError(f"{args.scenario} is not valid JSON: {error}") from error
+        if args.lock_timeout_ms is not None:
+            scenario = with_lock_timeout(scenario, args.lock_timeout_ms)
+        return _predict(args, scenario)
+
+    if not args.dsn:
+        raise BlastRadiusError("no shadow database: pass --dsn or set BLASTRADIUS_DSN")
+    workload = load_workload(args.workload)
+    migration = group_transactions(split_statements(_read(args.migration)), not args.autocommit)
+    scenario = capture(args.dsn, workload, migration, args.lock_timeout_ms)
+    if args.command == "check":
+        if args.save:
+            args.save.write_text(json.dumps(scenario, indent=2) + "\n")
+        return _predict(args, scenario)
+
+    predicted = simulate(scenario, args.seed)
+    measured = measure(args.dsn, workload, migration, scenario, args.seed, args.lock_timeout_ms)
+    print(report.comparison(predicted, measured))
+    return 0
+
+
+def main() -> int:
+    args = _parser().parse_args()
+    try:
+        return _run(args)
+    except BlastRadiusError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

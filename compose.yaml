@@ -1,0 +1,15 @@
+# Local PostgreSQL for the example and the integration tests.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: shop
+    ports: ["127.0.0.1:54329:5432"]
+    volumes:
+      - ./examples/orders/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    tmpfs: /var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -U postgres -d shop -h 127.0.0.1
+      interval: 1s
+      retries: 30

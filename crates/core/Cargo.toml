@@ -1,0 +1,13 @@
+[package]
+name = "blastradius-core"
+description = "Deterministic simulator of the PostgreSQL relation-lock queue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

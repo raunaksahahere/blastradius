@@ -1,0 +1,126 @@
+"""Lock capture against a real PostgreSQL server."""
+
+import json
+import sys
+from pathlib import Path
+
+import psycopg
+import pytest
+from blastradius import cli
+from blastradius.capture import capture
+from blastradius.errors import BlastRadiusError
+from blastradius.scenario import Scenario, Step
+from blastradius.workload import Workload
+
+ROOT = Path(__file__).parent.parent
+
+
+def workload(**query: object) -> Workload:
+    defaults = {"name": "q", "sql": "SELECT * FROM orders", "rate_per_sec": 1}
+    return Workload.model_validate({"pools": {"app": 1}, "queries": [defaults | query]})
+
+
+def captured(dsn: str, *statements: str) -> Scenario:
+    return capture(dsn, workload(), [list(statements)])
+
+
+def locks(step: Step) -> dict[str, str]:
+    return {lock["relation"]: lock["mode"] for lock in step["locks"]}
+
+
+def test_migration_locks_per_statement(shadow: str) -> None:
+    steps = captured(
+        shadow,
+        "ALTER TABLE products ADD COLUMN sku text",
+        "CREATE INDEX ON orders (total_cents)",
+    )["migration"][0]["steps"]
+    assert [s["label"].split()[0] for s in steps] == ["ALTER", "CREATE", "COMMIT"]
+    assert locks(steps[0]) == {"public.products": "AccessExclusiveLock"}
+    assert locks(steps[1])["public.orders"] == "ShareLock"
+
+
+def test_dropping_a_foreign_key_locks_the_referenced_table(shadow: str) -> None:
+    sql = "ALTER TABLE orders DROP CONSTRAINT orders_customer_id_fkey"
+    steps = captured(shadow, sql)["migration"][0]["steps"]
+    assert locks(steps[0])["public.orders"] == "AccessExclusiveLock"
+    assert locks(steps[0])["public.customers"] == "AccessExclusiveLock"
+
+
+def test_insert_locks_the_referenced_table(shadow: str) -> None:
+    sql = "INSERT INTO orders (customer_id, total_cents) VALUES (1, 1)"
+    scenario = capture(shadow, workload(sql=sql), [["SELECT 1"]])
+    held = {(lock["relation"], lock["mode"]) for lock in scenario["classes"][0]["locks"]}
+    assert ("public.orders", "RowExclusiveLock") in held
+    assert ("public.customers", "RowShareLock") in held
+
+
+def test_renamed_and_dropped_tables_keep_the_name_the_workload_uses(shadow: str) -> None:
+    steps = captured(shadow, "ALTER TABLE products RENAME TO items", "DROP TABLE orders")[
+        "migration"
+    ][0]["steps"]
+    assert locks(steps[0]) == {"public.products": "AccessExclusiveLock"}
+    assert locks(steps[1])["public.orders"] == "AccessExclusiveLock"
+
+
+def test_lock_timeout_set_by_the_migration_is_honoured(shadow: str) -> None:
+    sql = ["SET LOCAL lock_timeout = '2s'", "ALTER TABLE orders ADD COLUMN a int"]
+    steps = captured(shadow, *sql)["migration"][0]["steps"]
+    assert [s.get("lock_timeout_ms") for s in steps] == [None, 2000, None]
+    override = capture(shadow, workload(), [sql[1:]], lock_timeout_ms=300)
+    assert override["migration"][0]["steps"][0]["lock_timeout_ms"] == 300
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("CREATE INDEX CONCURRENTLY ON orders (total_cents)", "CONCURRENTLY operations are not"),
+        ("ALTER TABLE nope ADD COLUMN a int", 'relation "nope" does not exist'),
+    ],
+)
+def test_migration_errors(shadow: str, sql: str, message: str) -> None:
+    with pytest.raises(BlastRadiusError, match=message):
+        captured(shadow, sql)
+
+
+def test_shadow_is_untouched_and_clones_are_dropped(shadow: str) -> None:
+    def clones() -> set[str]:
+        with psycopg.connect(shadow) as connection:
+            rows = connection.execute("SELECT datname FROM pg_database").fetchall()
+        return {name for (name,) in rows}
+
+    before = clones()
+    captured(shadow, "DROP TABLE orders")
+    with pytest.raises(BlastRadiusError):
+        captured(shadow, "SELECT 1/0")
+    # Other test processes may add databases meanwhile; ours must all be gone.
+    leftovers = {n for n in clones() - before if not n.startswith("blastradius_test_")}
+    with psycopg.connect(shadow) as connection:
+        assert connection.execute("SELECT count(*) FROM orders").fetchone() == (20000,)
+    assert leftovers == set()
+
+
+def run_cli(monkeypatch: pytest.MonkeyPatch, *args: object) -> int:
+    monkeypatch.setattr(sys, "argv", ["blastradius", *map(str, args)])
+    return cli.main()
+
+
+def test_cli_budget_and_saved_scenario(
+    shadow: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    example, saved = ROOT / "examples/orders", tmp_path / "scenario.json"
+    args = [example / "migration.sql", "-w", example / "workload.yaml", "--dsn", shadow]
+    budget = ["--runs", 20, "--max-stall-ms", 1000]
+    assert run_cli(monkeypatch, "check", *args, "--save", saved, *budget) == cli.OVER_BUDGET
+    assert "blocked by sales_report" in capsys.readouterr().out
+
+    # The same scenario fits the budget once lock_timeout bounds the wait.
+    assert run_cli(monkeypatch, "simulate", saved, "--lock-timeout-ms", 500, *budget) == 0
+    capsys.readouterr()
+    assert run_cli(monkeypatch, "simulate", saved, "--json") == 0
+    assert json.loads(capsys.readouterr().out)["result"]["baseline_impacted"] == 0
+
+    assert run_cli(monkeypatch, "simulate", tmp_path / "missing.json") == cli.FAILED
+    assert "cannot read" in capsys.readouterr().err

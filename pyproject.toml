@@ -1,0 +1,41 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "blastradius"
+description = "Predict the outage a PostgreSQL migration will cause before you run it"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dynamic = ["version"] # from Cargo.toml
+dependencies = ["psycopg[binary]>=3.2", "pydantic>=2.9", "pyyaml>=6"]
+
+[project.scripts]
+blastradius = "blastradius.cli:main"
+
+[dependency-groups]
+dev = ["mypy", "pytest", "ruff", "types-pyyaml"]
+
+[tool.maturin]
+manifest-path = "crates/python/Cargo.toml"
+module-name = "blastradius._core"
+python-source = "python"
+features = ["pyo3/extension-module"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "crates/**/*.rs" }, { file = "crates/**/Cargo.toml" }]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+packages = ["blastradius"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
