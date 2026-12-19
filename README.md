@@ -62,18 +62,20 @@ running `pgbench`, with a transaction left open:
 $ blastradius verify migration.sql --workload sampled.yaml --seed 3
 Prediction against real PostgreSQL (seed 3)
                         predicted     measured
-  stall                      3.5s         3.9s
-  longest delay              3.5s         3.7s
-  impacted requests          2509         2803
+  stall                      3.7s         3.7s
+  longest delay              3.3s         3.6s
+  impacted requests          2753         2745
   failed requests               0            0
   migration             completed    completed
-  migration time             3.5s         3.5s
-  predicted |             ▁▃▅▇█                ▁▁                        |
-  measured  |             ▁▃▅▇█                ▁▁                        |
+  migration time             3.3s         3.3s
+  predicted |                  ▁▃▄▆▇█▃                     ▁▁            |
+  measured  |                  ▁▃▄▆▇█▃                     ▁▁            |
 ```
 
-The wait is predicted exactly. The recovery after it takes a little longer in
-reality; see [Limitations](#limitations).
+It was also tried on the last 200 migrations of Mastodon, with made-up traffic.
+All 27 predicted stalls happened, with a length within 3% of the prediction, and
+none of the 17 checked migrations predicted to be harmless caused one. See
+[the details and what they do not show](docs/mastodon.md).
 
 The test suite makes the same comparison for seven situations, including pool
 exhaustion, `lock_timeout` with retries and `CREATE INDEX CONCURRENTLY`. A second
@@ -143,9 +145,14 @@ uv run blastradius simulate scenario.json --lock-timeout-ms 500 --retries 20
    standard input, for tools that can print their SQL. `--format markdown` is
    made for pull request comments and `--format json` for scripts.
 
+   Migrations written in a framework's own language have to be turned into SQL
+   first, for example with `python manage.py sqlmigrate` in Django,
+   `alembic upgrade --sql` or Rails' log of a run on an empty database.
+
 | Workload field | Meaning |
 |---|---|
 | `pools` | Pool names and sizes |
+| `connection_overhead_ms` | How long a connection stays taken after each query: network, driver, application (0). `sample` fills in the network part |
 | `slo_ms` | Extra latency that counts as impacted (250) |
 | `horizon_ms` | Length of traffic after the migration starts (30000) |
 | `warmup_ms` | Length of traffic before it starts (automatic) |
@@ -195,9 +202,11 @@ is killed outright, a database named `blastradius_...` may be left to drop.
 - `CONCURRENTLY` is assumed to wait for every open transaction. PostgreSQL skips
   some idle ones, so the real command may finish sooner.
 - Only relation locks are modelled. Row locks and advisory locks are not.
-- CPU, I/O, network and driver time are not modelled. A connection is busy for
-  longer than its query runs, so recovery after a stall is slower than
-  predicted.
+- Competition for CPU and I/O is not modelled. Queries that slow each other down
+  while a backlog is worked off make recovery slower than predicted.
+- `connection_overhead_ms` decides how fast a busy pool recovers, and `sample`
+  only sees the network. Raise it if your application does other work while it
+  holds a connection.
 - Sampling does not see which short statements share a transaction. Only
   transactions open for two seconds or more keep their locks together.
 - Autovacuum and prepared transactions are not considered as blockers.

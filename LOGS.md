@@ -4,7 +4,7 @@ Where the project stands and what comes next. Update it at the end of each sessi
 
 ## Status on 2026-12-19
 
-- Last release: **v0.1.1**, on https://github.com/raunaksahahere/blastradius (public).
+- Last release: **v0.2.0**, on https://github.com/raunaksahahere/blastradius (public).
 - Goal: a tool for real production use, not a hackathon demo.
 
 ## Done
@@ -38,26 +38,28 @@ Where the project stands and what comes next. Update it at the end of each sessi
 - [x] Installers built by GitHub Actions: `.deb`, setup `.exe` and `.pkg`
 - [x] Fixes for Windows: `verify`, file encoding, redirected output
 
-Last test run: lint, types, 21 Rust tests, the conformance test and 81 Python
+### v0.2.0
+- [x] Time a connection is held beyond its query (`connection_overhead_ms`)
+- [x] Last 200 migrations of Mastodon, see `docs/mastodon.md`
+
+Last test run: lint, types, 22 Rust tests, the conformance test and 81 Python
 tests pass on PostgreSQL 14, 15, 16, 17 and 18.
 
 Live `pgbench` run (sampled, predicted, then migrated for real):
 
 |                   | predicted | measured |
 |-------------------|-----------|----------|
-| migration time    | 3.5s      | 3.5s     |
-| longest delay     | 3.5s      | 3.7s     |
-| stall             | 3.5s      | 3.9s     |
-| impacted requests | 2509      | 2803     |
+| migration time    | 3.3s      | 3.3s     |
+| longest delay     | 3.3s      | 3.6s     |
+| stall             | 3.7s      | 3.7s     |
+| impacted requests | 2753      | 2745     |
 
 ## To do
 
 - [ ] Sign the Windows and macOS installers (needs paid certificates)
-- [ ] Model the time a connection is held beyond query execution. This is the gap in
-      the `pgbench` numbers above
 - [ ] Autovacuum and prepared transactions as blockers
 - [ ] `DETACH PARTITION ... CONCURRENTLY`
-- [ ] Try it on a real application's database and migrations
+- [ ] Try it with real production traffic (Mastodon was tried with made-up traffic)
 
 ## Running the checks
 

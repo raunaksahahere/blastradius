@@ -6,6 +6,20 @@ release may change the command line and the file formats.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+### Added
+
+- `connection_overhead_ms` in workload files: how long a connection stays taken
+  after each query. `sample` measures the network part of it.
+- Results of running the last 200 migrations of Mastodon.
+
+### Fixed
+
+- Recovery after a stall was predicted too fast, because connections were
+  assumed to be free the moment a query finished. `verify` now measures what its
+  own client adds and includes it in the prediction.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added
