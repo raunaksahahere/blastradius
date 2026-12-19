@@ -220,8 +220,13 @@ def _run(args: argparse.Namespace) -> int:
             _write(args.save, json.dumps(captured.scenario, indent=2) + "\n")
         return _predict(args, captured.scenario)
 
-    predicted = simulate(captured.scenario, args.seed)
     measured = measure(args.dsn, captured, migration, args.seed, args.lock_timeout_ms)
+    # Predict for the client that was measured, not for the application's.
+    replayed: Scenario = {
+        **captured.scenario,
+        "connection_overhead_ms": measured.connection_overhead_ms,
+    }
+    predicted = simulate(replayed, args.seed)
     print(report.comparison(predicted, measured))
     return 0
 

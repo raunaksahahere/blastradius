@@ -216,3 +216,15 @@ fn holds_list_only_locks_that_hurt_the_workload() {
         (510.0, &["checkout".to_string()][..])
     );
 }
+
+#[test]
+fn connection_overhead_slows_recovery_but_holds_no_locks() {
+    let mut v = slow_report();
+    v["pools"]["app"] = json!(1);
+    v["classes"][1]["at_ms"] = json!([1000.0, 1001.0, 1002.0]);
+    v["connection_overhead_ms"] = json!(50.0);
+    let r = simulate(&parse(v), 0).unwrap();
+    // Let through at 7005, then one every 10 + 50 ms.
+    assert_eq!(r.summary.max_delay_ms, 7005.0 + 2.0 * 60.0 - 1002.0);
+    assert_eq!(r.migration.duration_ms, 7005.0);
+}

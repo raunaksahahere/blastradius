@@ -26,6 +26,8 @@ enum Event {
     Arrive(ActorId),
     StartMigration,
     StepDone(ActorId),
+    /// A finished request gives its connection back.
+    ReturnConnection(ActorId),
     /// The `u32` is the wait it belongs to; later waits ignore it.
     LockTimeout(ActorId, u32),
     DeadlockCheck(ActorId, u32),
@@ -182,6 +184,7 @@ impl<'a> Engine<'a> {
                 Event::Arrive(actor) => self.arrive(actor),
                 Event::StartMigration => self.advance(MIGRATION),
                 Event::StepDone(actor) => self.step_done(actor),
+                Event::ReturnConnection(actor) => self.return_connection(actor),
                 Event::LockTimeout(actor, wait) => {
                     if self.still_in(actor, wait) {
                         self.lock_timeout(actor);
@@ -406,6 +409,13 @@ impl<'a> Engine<'a> {
             self.end_wait(MIGRATION);
             self.advance(MIGRATION);
         }
+        match micros(self.scenario.connection_overhead_ms) {
+            0 => self.return_connection(actor),
+            overhead => self.push(self.now + overhead, Event::ReturnConnection(actor)),
+        }
+    }
+
+    fn return_connection(&mut self, actor: ActorId) {
         let pool = &mut self.pools[self.class_pool[self.arrivals[actor - 1].class]];
         match pool.queue.pop_front() {
             Some(next) => {

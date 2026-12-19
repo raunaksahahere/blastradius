@@ -82,6 +82,8 @@ class Workload(_Model):
     queries: Annotated[list[Query], Field(min_length=1)]
     slo_ms: NonNegative = 250
     """Extra latency above this counts as an impacted request."""
+    connection_overhead_ms: NonNegative = 0
+    """How long a connection stays taken after each query: network, driver, application."""
     horizon_ms: NonNegative = 30_000
     """How long traffic continues after the migration starts."""
     warmup_ms: NonNegative | None = None

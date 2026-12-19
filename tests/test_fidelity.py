@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import pytest
 from blastradius.capture import capture
 from blastradius.migration import Batch
-from blastradius.scenario import Retry, simulate
+from blastradius.scenario import Retry, Scenario, simulate
 from blastradius.verify import measure
 from blastradius.workload import Workload
 
@@ -102,8 +102,12 @@ def test_prediction_matches_postgres(shadow: str, case: Case) -> None:
         }
     )
     captured = capture(shadow, workload, [case.migration], case.lock_timeout_ms, case.retry)
-    predicted = simulate(captured.scenario, seed=1)
     measured = measure(shadow, captured, [case.migration], 1, case.lock_timeout_ms)
+    scenario: Scenario = {
+        **captured.scenario,
+        "connection_overhead_ms": measured.connection_overhead_ms,
+    }
+    predicted = simulate(scenario, seed=1)
     p, m = predicted["summary"], measured.summary
 
     assert predicted["migration"]["outcome"] == measured.migration_outcome == case.outcome

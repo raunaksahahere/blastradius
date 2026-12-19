@@ -7,6 +7,7 @@ PostgreSQL clone, while the real migration runs.
 import asyncio
 import re
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 
 import psycopg
@@ -18,12 +19,17 @@ from blastradius.migration import Batch
 from blastradius.scenario import Arrival, Record, Summary, schedule, summarize
 from blastradius.shadow import cloned_database
 
+CALIBRATION_REQUESTS = 600
+CALIBRATION_MAX_MS = 50
+
 
 @dataclass(frozen=True)
 class Measurement:
     summary: Summary
     migration_outcome: str
     migration_ms: float
+    connection_overhead_ms: float
+    """What the replay itself adds to each query, measured before the migration."""
 
 
 def measure(
@@ -97,6 +103,7 @@ class _Replay:
                     "SELECT set_config('lock_timeout', %s, false)",
                     [f"{round(self.lock_timeout_ms)}ms"],
                 )
+            overhead_ms = await self._overhead(pools, arrivals)
             lead_ms = max(0.0, -arrivals[0]["at_ms"]) if arrivals else 0.0
             self.origin = time.perf_counter() + lead_ms / 1000
             async with asyncio.TaskGroup() as group:
@@ -112,7 +119,28 @@ class _Replay:
         outcome, duration = migration.result()
         records = [request.result() for request in requests]
         summary = summarize(records, len(self.queries), self.scenario["slo_ms"])
-        return Measurement(summary, outcome, duration)
+        return Measurement(summary, outcome, duration, overhead_ms)
+
+    async def _overhead(
+        self, pools: dict[str, asyncio.Queue[AsyncConnection]], arrivals: list[Arrival]
+    ) -> float:
+        """How long a request keeps its connection beyond the query, under full load.
+
+        That is the state in which a backlog is worked off after a stall.
+        """
+        by_pool: dict[str, list[Arrival]] = defaultdict(list)
+        for arrival in arrivals:
+            if arrival["duration_ms"] <= CALIBRATION_MAX_MS:
+                by_pool[self.queries[arrival["class"]].pool].append(arrival)
+        if not by_pool:
+            return 0.0
+        name, quick = max(by_pool.items(), key=lambda item: len(item[1]))
+        quick = [quick[i % len(quick)] for i in range(CALIBRATION_REQUESTS)]
+        nominal_ms = sum(arrival["duration_ms"] for arrival in quick) / len(quick)
+        started = time.perf_counter()
+        await asyncio.gather(*(self._request(pools[name], arrival) for arrival in quick))
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        return max(0.0, elapsed_ms * pools[name].qsize() / len(quick) - nominal_ms)
 
     def _sql(self, arrival: Arrival) -> str:
         query = self.queries[arrival["class"]]

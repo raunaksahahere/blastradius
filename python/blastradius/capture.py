@@ -92,6 +92,7 @@ def capture(
         "slo_ms": workload.slo_ms,
         "deadlock_timeout_ms": deadlock_timeout or 1000,
         "retry": retry,
+        "connection_overhead_ms": workload.connection_overhead_ms,
     }
     return Capture(scenario, queries, skipped)
 

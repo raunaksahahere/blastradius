@@ -13,6 +13,7 @@ them, with `$1` in place of constants, so no data leaves the server.
 
 import math
 import re
+import statistics
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -118,16 +119,35 @@ def _sample(connection: Connection[Any], seconds: float, limit: int, tell: Repor
         average = sum(e["rate_per_sec"] * e["duration_ms"] / 1000 for e in long_entries)
         pools[LONG_POOL] = math.ceil(average + 4 * math.sqrt(average)) + 1
     document = yaml.dump(
-        {"pools": pools, "queries": entries}, Dumper=_Dumper, sort_keys=False, width=1000
+        {
+            "pools": pools,
+            "connection_overhead_ms": _round_trip_ms(connection),
+            "queries": entries,
+        },
+        Dumper=_Dumper,
+        sort_keys=False,
+        width=1000,
     )
     return (
         f"# Sampled by blastradius {__version__} over {elapsed:.0f}s.\n"
         "# Pools are database roles, sized by the most connections seen at once. Replace the\n"
         "# sizes with your real pool limits. Add anything that was not running at the time:\n"
         "# nightly reports, backups, batch jobs.\n"
+        "# connection_overhead_ms is the network round trip from here. Raise it if your\n"
+        "# application does other work while it holds a connection.\n"
         f"# {LONG_POOL} is not a real pool. It keeps those from crowding out other queries.\n"
         + document
     )
+
+
+def _round_trip_ms(connection: Connection[Any]) -> float:
+    """The least time a client needs per query beyond running it."""
+    timings = []
+    for _ in range(20):
+        started = time.perf_counter()
+        connection.execute("SELECT /* blastradius */ 1")
+        timings.append((time.perf_counter() - started) * 1000)
+    return round(statistics.median(timings), 3)
 
 
 def _statements_schema(connection: Connection[Any]) -> str:

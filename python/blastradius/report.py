@@ -264,5 +264,7 @@ def comparison(predicted: Simulation, measured: Measurement) -> str:
             *(f"  {name:<18} {a:>12} {b:>12}" for name, a, b in rows),
             f"  predicted |{_timeline(p, peak)}|",
             f"  measured  |{_timeline(m, peak)}|",
+            f"The replay keeps a connection for {measured.connection_overhead_ms:.1f}ms beyond "
+            "each query. This was measured before the migration and is part of the prediction.",
         ]
     )

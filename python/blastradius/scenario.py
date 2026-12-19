@@ -60,6 +60,7 @@ class Scenario(TypedDict):
     slo_ms: float
     deadlock_timeout_ms: float
     retry: Retry | None
+    connection_overhead_ms: NotRequired[float]
 
 
 # "class" is a keyword, hence the functional syntax.

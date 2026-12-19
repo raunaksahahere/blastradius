@@ -100,6 +100,10 @@ pub struct Scenario {
     pub deadlock_timeout_ms: f64,
     #[serde(default)]
     pub retry: Option<Retry>,
+    /// How long a connection stays taken after each query has finished: network,
+    /// driver and application code. No locks are held meanwhile.
+    #[serde(default)]
+    pub connection_overhead_ms: f64,
 }
 
 /// Increased when old scenario files would be misread.
@@ -162,6 +166,7 @@ impl Scenario {
         duration("warmup_ms", self.warmup_ms)?;
         duration("horizon_ms", self.horizon_ms)?;
         duration("slo_ms", self.slo_ms)?;
+        duration("connection_overhead_ms", self.connection_overhead_ms)?;
         duration("deadlock_timeout_ms", self.deadlock_timeout_ms)?;
         for (name, &size) in &self.pools {
             if size == 0 {
