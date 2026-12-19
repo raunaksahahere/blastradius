@@ -100,7 +100,7 @@ class Workload(_Model):
 
 def load_workload(path: Path) -> Workload:
     try:
-        return Workload.model_validate(yaml.safe_load(path.read_text()))
+        return Workload.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
     except OSError as error:
         raise BlastRadiusError(f"cannot read {path}: {error.strerror}") from error
     except (yaml.YAMLError, ValidationError) as error:

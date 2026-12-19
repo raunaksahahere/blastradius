@@ -12,11 +12,16 @@ requires-python = ">=3.12"
 dynamic = ["version"] # from Cargo.toml
 dependencies = ["psycopg[binary]>=3.2", "pydantic>=2.9", "pyyaml>=6"]
 
+[project.urls]
+Repository = "https://github.com/raunaksahahere/blastradius"
+Changelog = "https://github.com/raunaksahahere/blastradius/blob/main/CHANGELOG.md"
+
 [project.scripts]
 blastradius = "blastradius.cli:main"
 
 [dependency-groups]
 dev = ["mypy", "pytest", "ruff", "types-pyyaml"]
+package = ["pip-licenses", "pyinstaller"]
 
 [tool.maturin]
 manifest-path = "crates/python/Cargo.toml"

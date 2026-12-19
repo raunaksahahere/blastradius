@@ -1,13 +1,82 @@
 name: Release
+# A version tag publishes a release. Started by hand, it only builds and tests
+# the installers, which are then attached to the run.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  wheels:
+  installer:
+    name: installer (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu available, so the .deb runs on older systems too.
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
+          - { name: macos-arm64, os: macos-latest }
+          - { name: macos-x64, os: macos-15-intel }
+          - { name: windows-x64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup --yes --no-progress
+      - run: packaging/build.sh
+
+      - name: Install and test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install --yes ./dist/*.deb
+          packaging/smoke.sh
+          sudo apt-get remove --yes blastradius
+          ! command -v blastradius
+      - name: Install and test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sudo installer -pkg dist/*.pkg -target /
+          packaging/smoke.sh /usr/local/bin/blastradius
+      - name: Install and test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-Item dist\*.exe).FullName
+          Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
+          # What a new terminal would see.
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+          $command = (Get-Command blastradius).Source
+          & 'C:\Program Files\Git\bin\bash.exe' packaging/smoke.sh ($command -replace '\\', '/')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $folder = Split-Path $command
+          Start-Process "$folder\unins000.exe" -ArgumentList '/VERYSILENT' -Wait
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -like "*$folder*") {
+            throw 'the uninstaller left the folder in Path'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  wheel:
+    name: wheel (${{ matrix.os }}, ${{ matrix.target }})
     strategy:
       matrix:
         include:
@@ -19,9 +88,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check that the tag matches the version
-        shell: bash
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -30,18 +96,28 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}-${{ matrix.target }}
-          path: dist
+          path: dist/*
+          if-no-files-found: error
 
   release:
-    needs: wheels
+    if: github.ref_type == 'tag'
+    needs: [installer, wheel]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- * >SHA256SUMS)
+          # This version's section of the changelog.
+          awk -v heading="## [${GITHUB_REF_NAME#v}]" \
+            'index($0, "## [") == 1 { found = index($0, heading) == 1; next } found' \
+            CHANGELOG.md >notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md

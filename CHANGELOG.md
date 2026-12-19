@@ -6,6 +6,18 @@ release may change the command line and the file formats.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Added
+
+- Installers that need no Python: `.deb` for Linux, setup `.exe` for Windows and
+  `.pkg` for macOS, each installed and tested before it is released.
+
+### Fixed
+
+- On Windows, `verify` failed to start, files were not read as UTF-8, and
+  redirected output could fail.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

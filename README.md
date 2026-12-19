@@ -1,5 +1,7 @@
 # blastradius
 
+[![CI](https://github.com/raunaksahahere/blastradius/actions/workflows/ci.yml/badge.svg)](https://github.com/raunaksahahere/blastradius/actions/workflows/ci.yml)
+
 **Predict the outage a PostgreSQL migration will cause before you run it.**
 
 `ALTER TABLE ... ADD COLUMN` takes a few milliseconds. It can still take your
@@ -79,7 +81,26 @@ test sends thousands of random lock requests to the simulator and to a real
 server, and requires the same holders and waiters after every one. Both pass on
 PostgreSQL 14 to 18. It has not been tried on a large production system yet.
 
-## Try it
+## Install
+
+Download the file for your system from the
+[latest release](https://github.com/raunaksahahere/blastradius/releases/latest).
+Nothing else is needed, not even Python.
+
+| System | File | How |
+|---|---|---|
+| Debian, Ubuntu | `blastradius_VERSION_amd64.deb`, `_arm64.deb` | `sudo apt install ./blastradius_*.deb` |
+| Windows 10 or later | `blastradius-VERSION-windows-x64-setup.exe` | Run it, then open a new terminal |
+| macOS | `blastradius-VERSION-macos-arm64.pkg`, or `-x86_64.pkg` for Intel | Open it |
+
+The `.deb` needs glibc 2.35 or later: Ubuntu 22.04, Debian 12 or newer.
+
+The installers are not signed, so Windows and macOS warn about an unknown
+publisher. On Windows choose *More info*, then *Run anyway*. On macOS allow it
+under *System Settings > Privacy & Security*. `SHA256SUMS` in each release lets
+you check the download.
+
+## Try it from source
 
 Needs Rust 1.88+, [uv](https://docs.astral.sh/uv/) and Docker.
 

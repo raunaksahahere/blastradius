@@ -1,6 +1,7 @@
 """Command line interface."""
 
 import argparse
+import io
 import json
 import os
 import signal
@@ -136,7 +137,7 @@ def _natural(text: str) -> int:
 
 def _read(path: Path) -> str:
     try:
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
     except OSError as error:
         raise BlastRadiusError(f"cannot read {path}: {error.strerror}") from error
 
@@ -185,7 +186,7 @@ def _tell(message: str) -> None:
 
 def _write(path: Path, text: str) -> None:
     try:
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
     except OSError as error:
         raise BlastRadiusError(f"cannot write {path}: {error.strerror}") from error
 
@@ -226,6 +227,10 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    # Windows uses a legacy encoding when redirected, which cannot hold our output.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
     args = _parser().parse_args()
     # Stop like Ctrl-C does, so that clones are dropped. CI systems send this.
     signal.signal(signal.SIGTERM, signal.default_int_handler)

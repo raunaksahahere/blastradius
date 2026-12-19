@@ -42,7 +42,11 @@ def measure(
     with cloned_database(dsn) as clone:
         replay = _Replay(captured, migration, lock_timeout_ms)
         try:
-            return asyncio.run(replay.run(clone, schedule(captured.scenario, seed)))
+            # psycopg does not support the default event loop on Windows.
+            return asyncio.run(
+                replay.run(clone, schedule(captured.scenario, seed)),
+                loop_factory=asyncio.SelectorEventLoop,
+            )
         except psycopg.OperationalError as error:
             raise BlastRadiusError(f"verification could not run: {error}") from error
 

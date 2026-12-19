@@ -26,6 +26,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test -p blastradius-core --locked
 
+  other-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: cargo test -p blastradius-core --locked
+      - run: uv run --locked pytest # without the tests that need PostgreSQL
+
   python:
     runs-on: ubuntu-latest
     strategy:

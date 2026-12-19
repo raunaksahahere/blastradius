@@ -1,0 +1,118 @@
+{
+  "format": 1,
+  "pools": {
+    "app": 10,
+    "analytics": 2
+  },
+  "classes": [
+    {
+      "name": "checkout",
+      "pool": "app",
+      "rate_per_sec": 15.0,
+      "at_ms": [],
+      "duration_ms": 0.6107099999894672,
+      "distribution": "fixed",
+      "locks": [
+        {
+          "relation": "public.orders_id_seq",
+          "mode": "RowExclusiveLock"
+        },
+        {
+          "relation": "public.orders",
+          "mode": "RowExclusiveLock"
+        },
+        {
+          "relation": "public.customers",
+          "mode": "RowShareLock"
+        },
+        {
+          "relation": "public.customers_pkey",
+          "mode": "RowShareLock"
+        }
+      ]
+    },
+    {
+      "name": "order_history",
+      "pool": "app",
+      "rate_per_sec": 25.0,
+      "at_ms": [],
+      "duration_ms": 1.9090619999815317,
+      "distribution": "fixed",
+      "locks": [
+        {
+          "relation": "public.orders",
+          "mode": "AccessShareLock"
+        },
+        {
+          "relation": "public.orders_pkey",
+          "mode": "AccessShareLock"
+        }
+      ]
+    },
+    {
+      "name": "product_page",
+      "pool": "app",
+      "rate_per_sec": 40.0,
+      "at_ms": [],
+      "duration_ms": 0.16406800000368094,
+      "distribution": "fixed",
+      "locks": [
+        {
+          "relation": "public.products",
+          "mode": "AccessShareLock"
+        },
+        {
+          "relation": "public.products_pkey",
+          "mode": "AccessShareLock"
+        }
+      ]
+    },
+    {
+      "name": "sales_report",
+      "pool": "analytics",
+      "rate_per_sec": 0,
+      "at_ms": [
+        -1000.0
+      ],
+      "duration_ms": 6000.0,
+      "distribution": "fixed",
+      "locks": [
+        {
+          "relation": "public.orders",
+          "mode": "AccessShareLock"
+        },
+        {
+          "relation": "public.orders_pkey",
+          "mode": "AccessShareLock"
+        }
+      ]
+    }
+  ],
+  "migration": [
+    {
+      "steps": [
+        {
+          "label": "ALTER TABLE orders ADD COLUMN note text",
+          "locks": [
+            {
+              "relation": "public.orders",
+              "mode": "AccessExclusiveLock"
+            }
+          ],
+          "duration_ms": 2.862056000026314,
+          "lock_timeout_ms": null
+        },
+        {
+          "label": "COMMIT",
+          "locks": [],
+          "duration_ms": 0.39367499999798383
+        }
+      ]
+    }
+  ],
+  "warmup_ms": 1000,
+  "horizon_ms": 12000.0,
+  "slo_ms": 250.0,
+  "deadlock_timeout_ms": 1000.0,
+  "retry": null
+}

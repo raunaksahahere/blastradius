@@ -6,7 +6,6 @@ Where the project stands and what comes next. Update it at the end of each sessi
 
 - Last release: **v0.1.0**, tagged locally. Nothing has been pushed; there is no remote.
 - Goal: a tool for real production use, not a hackathon demo.
-- Commits are authored by raunaksahahere only, with no AI attribution.
 
 ## Done
 

@@ -61,4 +61,5 @@ it would have without contention.
 1. Set the version in `Cargo.toml`. The Python package reads it from there.
 2. Run `cargo check && uv lock` to refresh both lock files.
 3. Date the release in `CHANGELOG.md`.
-4. Commit, then `git tag -a vX.Y.Z -m vX.Y.Z`.
+4. Run the Release workflow by hand on GitHub to build and test the installers.
+5. Commit, then `git tag -a vX.Y.Z -m vX.Y.Z` and push the tag. The workflow publishes it.
