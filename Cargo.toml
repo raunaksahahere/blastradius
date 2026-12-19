@@ -6,7 +6,7 @@ members = ["crates/core", "crates/python"]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

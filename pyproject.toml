@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "blastradius"
 description = "Predict the outage a PostgreSQL migration will cause before you run it"
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dynamic = ["version"] # from Cargo.toml

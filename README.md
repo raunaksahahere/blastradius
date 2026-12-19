@@ -1,8 +1,30 @@
-# blastradius
+<p align="center">
+  <img src="https://raw.githubusercontent.com/raunaksahahere/blastradius/main/docs/assets/banner.svg" alt="blastradius: predict the outage a PostgreSQL migration will cause before you run it." width="100%">
+</p>
 
-[![CI](https://github.com/raunaksahahere/blastradius/actions/workflows/ci.yml/badge.svg)](https://github.com/raunaksahahere/blastradius/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/raunaksahahere/blastradius/actions/workflows/ci.yml"><img src="https://github.com/raunaksahahere/blastradius/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/raunaksahahere/blastradius/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-7c3aed" alt="Release v0.2.0"></a>
+  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python 3.12 or later">
+  <img src="https://img.shields.io/badge/Rust-1.88%2B-DEA584?logo=rust&logoColor=white" alt="Rust 1.88 or later">
+  <img src="https://img.shields.io/badge/PostgreSQL-14%E2%80%9318-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL 14 to 18">
+  <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-475569" alt="Linux, macOS and Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Status: alpha">
+</p>
 
-**Predict the outage a PostgreSQL migration will cause before you run it.**
+<p align="center">
+  <a href="#install"><b>Install</b></a> ·
+  <a href="#why-blastradius"><b>Why blastradius</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#measured-results"><b>Results</b></a> ·
+  <a href="#limits-read-these"><b>Limits</b></a> ·
+  <a href="#documentation"><b>Documentation</b></a>
+</p>
+
+---
+
+**Measure the locks your migration takes, simulate the queue and the pools, and see the outage before you run it.**
 
 `ALTER TABLE ... ADD COLUMN` takes a few milliseconds. It can still take your
 application down. If a slow report is reading the table, the `ALTER` waits for
@@ -13,6 +35,13 @@ stop loading too.
 Migration linters check the SQL. They cannot see this, because it depends on
 your traffic. blastradius measures the locks your migration and queries really
 take, then simulates the lock queue and the connection pools.
+
+```mermaid
+flowchart LR
+  M["ALTER TABLE<br/>waits for a lock"] --> Q["every later query<br/>on the table queues"]
+  Q --> P["queued queries hold<br/>their connections"]
+  P --> X(["pool runs dry:<br/>unrelated pages stall"])
+```
 
 ```console
 $ blastradius check migration.sql --workload workload.yaml
@@ -52,7 +81,18 @@ Safer ways to run it unchanged (p95)
 Every alternative is simulated, not just recommended. When a statement was slow
 on the shadow while it blocked queries, the report also says how to rewrite it.
 
-## Is the prediction right?
+## Why blastradius
+
+| | Feature | What it means |
+|:-:|---|---|
+| 🔒 | **Real locks, not guesses** | Runs the migration on a throwaway clone of a shadow database and records the locks it takes and for how long. |
+| 🌊 | **Queue and pool simulation** | A deterministic Rust engine replays your traffic against the lock queue and the connection pools, 200 seeded runs at a time. |
+| 🛟 | **Alternatives that are simulated** | Every suggestion, such as `lock_timeout` with retries, is run through the same simulation before it is shown. |
+| 🎯 | **Checked against PostgreSQL** | `blastradius verify` runs the same traffic and the real migration on a real server and compares. |
+| 🧾 | **Safe to point at production** | Sampling opens one read-only connection and saves queries with `$1` in place of constants. |
+| 🚦 | **CI-ready** | `check` exits 1 when the p95 stall exceeds your budget; `--format markdown` is made for pull request comments. |
+
+## Measured results
 
 `blastradius verify` runs the same traffic and the real migration against a real
 PostgreSQL server and compares. This workload was sampled from a live server
@@ -194,7 +234,7 @@ A migration that creates roles or tablespaces, or that connects elsewhere,
 reaches beyond the clone. Use a shadow server you can afford to lose. If a run
 is killed outright, a database named `blastradius_...` may be left to drop.
 
-## Limitations
+## Limits (read these)
 
 - Of the statements that cannot run inside a transaction, only `CREATE INDEX`,
   `DROP INDEX` and `REINDEX` with `CONCURRENTLY` are supported. Others, such as
@@ -221,10 +261,33 @@ is killed outright, a database named `blastradius_...` may be left to drop.
 
 ## How it works
 
+```mermaid
+flowchart LR
+  A["migration.sql"] --> C
+  W["workload.yaml<br/>(or sampled from production)"] --> C
+  subgraph C["Python: capture"]
+    S["shadow clone:<br/>run statements, record locks and durations"]
+  end
+  C --> E["Rust engine<br/>lock queue · pools · seeded runs"]
+  E --> R(["report · safer plans · exit code"])
+  E -.-> V["verify:<br/>same traffic on real PostgreSQL"]
+```
+
 Python captures and verifies; a deterministic Rust engine simulates. See
 [docs/architecture.md](docs/architecture.md).
 
+## Documentation
+
+| | Document | What it covers |
+|:-:|---|---|
+| 🏗️ | [Architecture](docs/architecture.md) | How capture, the engine and `verify` fit together |
+| 🐘 | [Mastodon trial](docs/mastodon.md) | The last 200 Mastodon migrations, and what they do not show |
+| 📜 | [Changelog](CHANGELOG.md) | What changed in each release |
+
 ## Development
+
+<details>
+<summary><b>Build and test</b></summary>
 
 ```sh
 docker compose up -d --wait
@@ -233,9 +296,17 @@ scripts/check.sh
 
 This runs the linters and all tests, in parallel. `cargo test` and
 `uv run pytest` work on their own too; tests that need PostgreSQL are skipped
-unless `BLASTRADIUS_TEST_DSN` is set.
-Versions follow [SemVer](https://semver.org); see the [changelog](CHANGELOG.md).
+unless `BLASTRADIUS_TEST_DSN` is set. Versions follow [SemVer](https://semver.org);
+see the [changelog](CHANGELOG.md).
 
-## License
+</details>
 
-[MIT](LICENSE)
+<div align="center">
+
+<br />
+
+**Built by [Raunak Saha](https://github.com/raunaksahahere)** · [Apache-2.0 License](LICENSE)
+
+⭐ If blastradius saves you from an outage, a star on the repo goes a long way.
+
+</div>
