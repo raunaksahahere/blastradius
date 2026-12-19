@@ -68,7 +68,6 @@ class _Statement:
 
 @dataclass
 class _Transaction:
-    role: str
     age_ms: float = 0
     sightings: int = 0
     locks: set[tuple[str, str]] = field(default_factory=set)
@@ -200,7 +199,7 @@ def _poll(
         open_connections[role] += 1
         if started is None:
             continue
-        transaction = transactions.setdefault((pid, started), _Transaction(role))
+        transaction = transactions.setdefault((pid, started), _Transaction())
         transaction.age_ms = max(transaction.age_ms, age_ms)
         transaction.sightings += 1
         transaction.locks |= {(relation, mode) for relation, mode in locks}
@@ -275,12 +274,12 @@ def _transaction_entries(
     By Little's law, rate = average number in progress / duration. This holds
     however little of an hour-long transaction the sample has seen.
     """
-    groups: dict[tuple[str, frozenset[tuple[str, str]]], list[_Transaction]] = defaultdict(list)
+    groups: dict[frozenset[tuple[str, str]], list[_Transaction]] = defaultdict(list)
     for transaction in transactions.values():
         if transaction.age_ms >= LONG_MS and transaction.locks:
-            groups[transaction.role, frozenset(transaction.locks)].append(transaction)
+            groups[frozenset(transaction.locks)].append(transaction)
     entries = []
-    for number, ((role, held), members) in enumerate(groups.items(), start=1):
+    for number, (held, members) in enumerate(groups.items(), start=1):
         duration_ms = max(t.age_ms for t in members)
         in_progress = sum(t.sightings for t in members) / polls
         locks: dict[str, list[str]] = {}

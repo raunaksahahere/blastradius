@@ -14,55 +14,70 @@ take, then simulates the lock queue and the connection pools.
 
 ```console
 $ blastradius check migration.sql --workload workload.yaml
-Locks taken by the migration
-  AccessExclusive      public.orders                ALTER TABLE orders ADD COLUMN note text
+Locks that block your queries
+  ALTER TABLE orders ADD COLUMN note text
+    AccessExclusive on public.orders for 4ms, blocks checkout, order_history, sales_report
 
-Predicted stall over 200 simulated runs
-  median 5.0s   p95 5.0s   worst 5.0s
+Prediction from 200 simulated runs
+  stall           median 5.1s     p95 5.1s     worst 5.1s
+  longest delay   median 5.0s     p95 5.0s     worst 5.0s
+  migration time  median 5.0s     p95 5.0s     worst 5.0s
 
 Worst case (seed 178)
 Migration: completed after 5.0s
   ALTER TABLE orders ADD COLUMN note text
     waited 5.0s for AccessExclusive on public.orders, blocked by sales_report
-Requests: 406 of 1042 delayed by more than 250ms or failed
+Requests: 409 of 1042 delayed by more than 250ms or failed
   query          requests  impacted  failed  max delay
   checkout            187        72       0       4.9s
-  order_history       343       139       0       5.0s
-  product_page        511       195       0       4.8s
+  order_history       343       141       0       5.0s
+  product_page        511       196       0       4.8s
   sales_report          1         0       0        0ms
 Overdue requests over time (peak 403)
   |      ▁▁▁▂▂▂▃▃▄▄▅▅▅▅▆▆▇▇▇███                                |
   -1.0s to 12.0s, migration starts at 0
-Pool 'app' had no free connection for 4.8s
+Pool 'app' had no free connection for 4.9s
+
+Safer ways to run it unchanged (p95)
+  --lock-timeout-ms 250 --retries 30 --retry-delay-ms 2000
+    stall 0ms, longest delay 250ms, migration completes in 6.8s
+  while sales_report is not running
+    stall 0ms, longest delay 3ms, migration completes in 5ms
 ```
 
 `product_page` never reads `orders`. It stalls because the pool is empty.
 
+Every alternative is simulated, not just recommended. When a statement was slow
+on the shadow while it blocked queries, the report also says how to rewrite it.
+
 ## Is the prediction right?
 
 `blastradius verify` runs the same traffic and the real migration against a real
-PostgreSQL server and compares:
+PostgreSQL server and compares. This workload was sampled from a live server
+running `pgbench`, with a transaction left open:
 
 ```console
-$ blastradius verify migration.sql --workload workload.yaml
-Prediction against real PostgreSQL (seed 0)
+$ blastradius verify migration.sql --workload sampled.yaml --seed 3
+Prediction against real PostgreSQL (seed 3)
                         predicted     measured
-  stall                      5.0s         5.0s
-  longest delay              5.0s         5.0s
-  impacted requests           377          378
+  stall                      3.5s         3.9s
+  longest delay              3.5s         3.7s
+  impacted requests          2509         2803
   failed requests               0            0
   migration             completed    completed
-  migration time             5.0s         5.0s
-  predicted |      ▁▁▁▁▂▂▂▃▃▄▄▄▅▅▆▆▇▇▇███                                |
-  measured  |      ▁▁▁▁▂▂▂▃▃▄▄▄▅▅▆▆▇▇▇███                                |
+  migration time             3.5s         3.5s
+  predicted |             ▁▃▅▇█                ▁▁                        |
+  measured  |             ▁▃▅▇█                ▁▁                        |
 ```
+
+The wait is predicted exactly. The recovery after it takes a little longer in
+reality; see [Limitations](#limitations).
 
 The test suite makes the same comparison for seven situations, including pool
 exhaustion, `lock_timeout` with retries and `CREATE INDEX CONCURRENTLY`. A second
 test sends thousands of random lock requests to the simulator and to a real
 server, and requires the same holders and waiters after every one. Both pass on
-PostgreSQL 14 to 18. The workloads are small and synthetic; see
-[Limitations](#limitations).
+PostgreSQL 14 to 18. It has not been tried on a large production system yet.
 
 ## Try it
 
@@ -100,8 +115,12 @@ uv run blastradius simulate scenario.json --lock-timeout-ms 500 --retries 20
    and with 2 on errors.
 
    ```sh
-   blastradius check migration.sql -w workload.yaml --max-stall-ms 1000
+   blastradius check migrations/*.sql -w workload.yaml --max-stall-ms 1000
    ```
+
+   Files run in the order given, each in its own transaction, and `-` reads
+   standard input, for tools that can print their SQL. `--format markdown` is
+   made for pull request comments and `--format json` for scripts.
 
 | Workload field | Meaning |
 |---|---|
@@ -131,9 +150,21 @@ Queries are saved with `$1` in place of constants, so the file holds no customer
 data. Long transactions are saved as the locks they hold, not as SQL. That
 includes sessions left idle in a transaction, which statistics never show.
 
-By default the migration runs in one transaction. Use `--autocommit` if your
+### Transactions and timeouts
+
+By default each file runs in one transaction. Use `--autocommit` if your
 migration tool commits after each statement. A `CONCURRENTLY` statement needs its
 own file or `--autocommit`, just as it does in PostgreSQL.
+
+`--lock-timeout-ms`, `--retries` and `--retry-delay-ms` show what the migration
+would do if your migration tool were set up that way. blastradius never runs it
+on your production database.
+
+### The shadow server
+
+A migration that creates roles or tablespaces, or that connects elsewhere,
+reaches beyond the clone. Use a shadow server you can afford to lose. If a run
+is killed outright, a database named `blastradius_...` may be left to drop.
 
 ## Limitations
 
@@ -143,8 +174,12 @@ own file or `--autocommit`, just as it does in PostgreSQL.
 - `CONCURRENTLY` is assumed to wait for every open transaction. PostgreSQL skips
   some idle ones, so the real command may finish sooner.
 - Only relation locks are modelled. Row locks and advisory locks are not.
-- CPU and I/O contention are not modelled, so recovery after a long stall may
-  be slower than predicted.
+- CPU, I/O, network and driver time are not modelled. A connection is busy for
+  longer than its query runs, so recovery after a stall is slower than
+  predicted.
+- Sampling does not see which short statements share a transaction. Only
+  transactions open for two seconds or more keep their locks together.
+- Autovacuum and prepared transactions are not considered as blockers.
 - It predicts stalls, not broken queries. If you drop a column that is still in
   use, `verify` shows failures that `check` does not.
 - `pg_locks` does not show the order in which one statement takes several
@@ -162,11 +197,13 @@ Python captures and verifies; a deterministic Rust engine simulates. See
 ## Development
 
 ```sh
-cargo test -p blastradius-core
-BLASTRADIUS_TEST_DSN=postgresql://postgres:postgres@127.0.0.1:54329/postgres uv run pytest
+docker compose up -d --wait
+scripts/check.sh
 ```
 
-Tests that need PostgreSQL are skipped when the variable is not set.
+This runs the linters and all tests, in parallel. `cargo test` and
+`uv run pytest` work on their own too; tests that need PostgreSQL are skipped
+unless `BLASTRADIUS_TEST_DSN` is set.
 Versions follow [SemVer](https://semver.org); see the [changelog](CHANGELOG.md).
 
 ## License
