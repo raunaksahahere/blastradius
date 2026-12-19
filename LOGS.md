@@ -4,7 +4,7 @@ Where the project stands and what comes next. Update it at the end of each sessi
 
 ## Status on 2026-12-19
 
-- Last release: **v0.1.0**, tagged locally. Nothing has been pushed; there is no remote.
+- Last release: **v0.1.1**, on https://github.com/raunaksahahere/blastradius (public).
 - Goal: a tool for real production use, not a hackathon demo.
 
 ## Done
@@ -29,9 +29,14 @@ Where the project stands and what comes next. Update it at the end of each sessi
 - [x] Temporary databases are dropped on Ctrl-C and SIGTERM
 - [x] Stall no longer counts a request's own running time
 - [x] Sampled long transactions get their own pool (they caused false stalls)
-- [x] Release workflow file (never run, needs GitHub)
+- [x] Release workflow file
 - [x] `scripts/check.sh` runs every check in parallel
 - [x] README covers the new features and their limits
+
+### v0.1.1
+- [x] Public repository, CI passing on Linux, Windows and macOS
+- [x] Installers built by GitHub Actions: `.deb`, setup `.exe` and `.pkg`
+- [x] Fixes for Windows: `verify`, file encoding, redirected output
 
 Last test run: lint, types, 21 Rust tests, the conformance test and 81 Python
 tests pass on PostgreSQL 14, 15, 16, 17 and 18.
@@ -47,7 +52,7 @@ Live `pgbench` run (sampled, predicted, then migrated for real):
 
 ## To do
 
-- [ ] Publish to GitHub and see CI and the release workflow run (ask first)
+- [ ] Sign the Windows and macOS installers (needs paid certificates)
 - [ ] Model the time a connection is held beyond query execution. This is the gap in
       the `pgbench` numbers above
 - [ ] Autovacuum and prepared transactions as blockers
